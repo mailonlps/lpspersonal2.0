@@ -1,0 +1,97 @@
+import type { LucideIcon } from "lucide-react";
+
+export interface NavItem {
+  id: string;
+  label: string;
+  shortLabel: string;
+  href: string;
+  icon: LucideIcon;
+  badge?: string;
+  isPrimaryAction?: boolean;
+}
+
+export type AthleteStatus = "ativo" | "inativo";
+
+export interface AthleteRecord {
+  id: string;
+  trainer_id: string;
+  name: string;
+  email: string;
+  status: AthleteStatus;
+  created_at: string;
+}
+
+export interface WorkoutRecord {
+  id: string;
+  athlete_id: string;
+  trainer_id: string;
+  title: string;
+  status: "ativo" | "arquivado";
+  created_at: string;
+}
+
+export interface ExercisePrescription {
+  id: string;
+  workoutId?: string;
+  athleteId?: string;
+  order: number;
+  name: string;
+  muscleGroup: string;
+  sets: number;
+  reps: string;
+  loadKg: number;
+  restSeconds: number;
+  cadence: string;
+  rpeTarget: number;
+  completedInGym?: boolean;
+  supersetId?: string | null;
+  videoId?: string | null;
+  imageUrl?: string | null;
+}
+
+export interface YouTubeSearchVideoItem {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  durationHint?: string;
+}
+
+export interface WebImageSearchResultItem {
+  id: string;
+  title: string;
+  sourceLabel: string;
+  thumbnailUrl: string;
+  imageUrl: string;
+}
+
+export interface StudentTelemetry {
+  id: string;
+  name: string;
+  email?: string;
+  status?: AthleteStatus;
+  tier: "Black" | "Gold" | "Performance";
+  goal: string;
+  readinessScore: number;
+  weeklyCompliance: number;
+  activeSplit: string;
+  lastSessionNote: string;
+}
+
+export interface CommandCenterSnapshot {
+  user: {
+    id: string;
+    email: string;
+  } | null;
+  trainerName: string;
+  trainerEmail: string;
+  trainerInitials: string;
+  athletes: AthleteRecord[];
+  athletesCount: number;
+  todaySessionsCount: number;
+  activeWorkoutsCount: number;
+  complianceRate: number | null;
+  complianceLabel?: string;
+  activeStudent: StudentTelemetry | null;
+  initialExercises: ExercisePrescription[];
+}

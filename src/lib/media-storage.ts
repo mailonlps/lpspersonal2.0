@@ -1,0 +1,249 @@
+import { cacheExerciseMediaBlobLocally } from "@/lib/dexie";
+import { createClient } from "@/lib/supabase/client";
+
+const EXERCISE_MEDIA_BUCKET = "exercise-media";
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: string } {
+  const [header, payload] = dataUrl.split(",");
+  const mimeMatch = header?.match(/data:([^;,]+)/);
+  const mimeType = mimeMatch?.[1] || "image/jpeg";
+
+  if (header?.includes(";base64")) {
+    const binary = atob(payload ?? "");
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return {
+      blob: new Blob([bytes], { type: mimeType }),
+      mimeType,
+    };
+  }
+
+  const decoded = decodeURIComponent(payload ?? "");
+  return {
+    blob: new Blob([decoded], { type: mimeType }),
+    mimeType,
+  };
+}
+
+/**
+ * Normalizes and compresses an image Blob/File or Data URL in the browser via `<canvas>`
+ * so it uploads fast to Supabase Storage and caches cleanly in Dexie.js IndexedDB.
+ */
+async function normalizeImageToBlobAndDataUrl(
+  rawSource: Blob | string
+): Promise<{
+  blob: Blob;
+  blobDataUrl: string;
+  mimeType: string;
+  extension: string;
+}> {
+  if (typeof rawSource === "string" && rawSource.startsWith("data:image/svg")) {
+    const { blob, mimeType } = dataUrlToBlob(rawSource);
+    return {
+      blob,
+      blobDataUrl: rawSource,
+      mimeType,
+      extension: "svg",
+    };
+  }
+
+  if (rawSource instanceof Blob && rawSource.type === "image/svg+xml") {
+    const text = await rawSource.text();
+    const svgDataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(text)}`;
+    return {
+      blob: rawSource,
+      blobDataUrl: svgDataUrl,
+      mimeType: "image/svg+xml",
+      extension: "svg",
+    };
+  }
+
+  const objectUrl =
+    typeof rawSource === "string"
+      ? rawSource
+      : URL.createObjectURL(rawSource);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.crossOrigin = "anonymous";
+      element.onload = () => resolve(element);
+      element.onerror = () =>
+        reject(new Error("Não foi possível decodificar a imagem selecionada."));
+      element.src = objectUrl;
+    });
+
+    const maxDimension = 960;
+    let width = img.naturalWidth || 640;
+    let height = img.naturalHeight || 360;
+
+    if (width > maxDimension || height > maxDimension) {
+      if (width >= height) {
+        height = Math.round((height * maxDimension) / width);
+        width = maxDimension;
+      } else {
+        width = Math.round((width * maxDimension) / height);
+        height = maxDimension;
+      }
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+
+    if (!ctx) {
+      throw new Error("Contexto 2D indisponível para processar o Blob.");
+    }
+
+    ctx.fillStyle = "#09090b";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blobDataUrl = canvas.toDataURL("image/jpeg", 0.84);
+    const { blob } = dataUrlToBlob(blobDataUrl);
+
+    return {
+      blob,
+      blobDataUrl,
+      mimeType: "image/jpeg",
+      extension: "jpg",
+    };
+  } finally {
+    if (typeof rawSource !== "string") {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+/**
+ * Anti-Hotlink & Offline-First Pipeline:
+ * 1. If the source is an external Web URL, proxies it through `/api/search-images` (POST)
+ *    to obtain a clean local Blob (never saving raw external hotlinks).
+ * 2. Normalizes the Blob via `<canvas>`.
+ * 3. Uploads the Blob to the `exercise-media` bucket in Supabase Storage and gets the secure public URL.
+ * 4. Simultaneously caches the `blobDataUrl` in Dexie.js (`mediaCache` + `exercises`) for instant Offline Mode.
+ */
+export async function processAndUploadExerciseImage(params: {
+  exerciseId: string;
+  source: File | Blob | string;
+}): Promise<{
+  safeImageUrl: string;
+  offlineDataUrl: string;
+  uploadedToStorageBucket: boolean;
+}> {
+  const { exerciseId, source } = params;
+
+  let normalizedSource: Blob | string = source;
+
+  // Step 1: If source is an external HTTP(S) URL, download bytes via our server proxy (Anti-Hotlink)
+  if (typeof source === "string" && /^https?:\/\//i.test(source)) {
+    const proxyRes = await fetch("/api/search-images", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ imageUrl: source }),
+    });
+
+    if (!proxyRes.ok) {
+      throw new Error(
+        "Não foi possível descarregar o Blob da imagem externa com segurança."
+      );
+    }
+
+    const proxyPayload = (await proxyRes.json()) as {
+      dataUrl?: string;
+      error?: string;
+    };
+
+    if (!proxyPayload.dataUrl) {
+      throw new Error(
+        proxyPayload.error || "Resposta inválida ao processar Blob da imagem."
+      );
+    }
+
+    normalizedSource = proxyPayload.dataUrl;
+  }
+
+  // Step 2: Normalize to clean Blob + Base64 Data URI for Dexie.js
+  const { blob, blobDataUrl, mimeType, extension } =
+    await normalizeImageToBlobAndDataUrl(normalizedSource);
+
+  let safeImageUrl = blobDataUrl;
+  let uploadedToStorageBucket = false;
+
+  // Step 3: Upload Blob to Supabase Storage bucket (`exercise-media`)
+  const supabase = createClient();
+  if (supabase) {
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      const ownerPrefix = user?.id ?? "trainer";
+      const filePath = `${ownerPrefix}/${exerciseId}/media-${Date.now()}.${extension}`;
+
+      let { error: uploadErr } = await supabase.storage
+        .from(EXERCISE_MEDIA_BUCKET)
+        .upload(filePath, blob, {
+          upsert: true,
+          contentType: mimeType,
+          cacheControl: "31536000",
+        });
+
+      // If bucket does not exist yet on remote Supabase, attempt to create it and retry
+      if (uploadErr) {
+        await supabase.storage
+          .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
+          .catch(() => null);
+
+        const retryRes = await supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .upload(filePath, blob, {
+            upsert: true,
+            contentType: mimeType,
+            cacheControl: "31536000",
+          });
+        uploadErr = retryRes.error;
+      }
+
+      if (!uploadErr) {
+        const { data: publicUrlData } = supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .getPublicUrl(filePath);
+
+        if (publicUrlData?.publicUrl) {
+          safeImageUrl = publicUrlData.publicUrl;
+          uploadedToStorageBucket = true;
+        }
+      } else {
+        console.warn(
+          "[LPS Media Storage] Bucket 'exercise-media' requer migração no painel Supabase; utilizando Data URI Anti-Hotlink seguro:",
+          uploadErr.message
+        );
+      }
+    } catch (storageEx) {
+      console.error(
+        "[LPS Media Storage] Exceção no upload para Supabase Storage:",
+        storageEx
+      );
+    }
+  }
+
+  // Step 4: Simultaneously cache the Blob Data URI in Dexie.js for 100% Offline-First operation
+  await cacheExerciseMediaBlobLocally({
+    exerciseId,
+    remoteUrl: safeImageUrl,
+    blobDataUrl,
+    mimeType,
+  });
+
+  return {
+    safeImageUrl,
+    offlineDataUrl: blobDataUrl,
+    uploadedToStorageBucket,
+  };
+}
