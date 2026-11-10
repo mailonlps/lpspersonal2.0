@@ -1,6 +1,18 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getCuratedWebExerciseImages } from "@/lib/media-catalog";
 import type { WebImageSearchResultItem } from "@/types/lps";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+interface GoogleCustomSearchImageItem {
+  title?: string;
+  link?: string;
+  displayLink?: string;
+  image?: {
+    thumbnailLink?: string;
+    contextLink?: string;
+  };
+}
 
 interface PexelsPhotoItem {
   id: number;
@@ -13,208 +25,312 @@ interface PexelsPhotoItem {
   };
 }
 
-interface WikimediaPageItem {
-  pageid?: number;
-  title?: string;
-  imageinfo?: {
-    url?: string;
-    thumburl?: string;
-  }[];
+interface UnsplashPhotoItem {
+  id: string;
+  alt_description?: string | null;
+  description?: string | null;
+  urls?: {
+    small?: string;
+    regular?: string;
+  };
 }
 
-async function searchDuckDuckGoImages(
-  query: string
-): Promise<WebImageSearchResultItem[]> {
-  try {
-    const tokenPageRes = await fetch(
-      `https://duckduckgo.com/?q=${encodeURIComponent(query)}&iax=images&ia=images`,
-      {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        },
-        cache: "no-store",
-      }
-    );
-
-    if (!tokenPageRes.ok) return [];
-    const html = await tokenPageRes.text();
-    const vqdMatch =
-      html.match(/vqd=['"]([^'"]+)['"]/) ??
-      html.match(/vqd=([0-9-]+)&/);
-    const vqd = vqdMatch?.[1];
-    if (!vqd) return [];
-
-    const ddgJsonUrl = `https://duckduckgo.com/i.js?l=br-pt&o=json&q=${encodeURIComponent(
-      query
-    )}&vqd=${encodeURIComponent(vqd)}&f=,,,&p=1`;
-
-    const ddgRes = await fetch(ddgJsonUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        Referer: "https://duckduckgo.com/",
-        Accept: "application/json",
-      },
-      cache: "no-store",
-    });
-
-    if (!ddgRes.ok) return [];
-    const ddgData = (await ddgRes.json()) as {
-      results?: {
-        title?: string;
-        image?: string;
-        thumbnail?: string;
-        source?: string;
-      }[];
-    };
-
-    return (ddgData.results ?? [])
-      .slice(0, 12)
-      .map((item, idx): WebImageSearchResultItem | null => {
-        if (!item.image || !item.thumbnail) return null;
-        return {
-          id: `ddg-${idx}-${Date.now()}`,
-          title: item.title ?? query,
-          sourceLabel: "DuckDuckGo Images",
-          thumbnailUrl: item.thumbnail,
-          imageUrl: item.image,
-        };
-      })
-      .filter((x): x is WebImageSearchResultItem => x !== null);
-  } catch {
-    return [];
-  }
+function buildProxiedThumbnailUrl(rawUrl: string): string {
+  return `/api/search-images?proxyUrl=${encodeURIComponent(rawUrl)}`;
 }
 
-async function searchWikimediaExerciseImages(
-  query: string
-): Promise<WebImageSearchResultItem[]> {
+async function fetchRemoteImageAsBinary(targetUrl: string): Promise<{
+  bytes: Uint8Array;
+  contentType: string;
+}> {
+  let parsedUrl: URL;
   try {
-    const wikiUrl = new URL("https://commons.wikimedia.org/w/api.php");
-    wikiUrl.searchParams.set("action", "query");
-    wikiUrl.searchParams.set("generator", "search");
-    wikiUrl.searchParams.set(
-      "gsrsearch",
-      `filetype:bitmap|drawing ${query} exercise gym`
-    );
-    wikiUrl.searchParams.set("gsrnamespace", "6");
-    wikiUrl.searchParams.set("gsrlimit", "10");
-    wikiUrl.searchParams.set("prop", "imageinfo");
-    wikiUrl.searchParams.set("iiprop", "url");
-    wikiUrl.searchParams.set("iiurlwidth", "640");
-    wikiUrl.searchParams.set("format", "json");
-    wikiUrl.searchParams.set("origin", "*");
-
-    const res = await fetch(wikiUrl.toString(), { cache: "no-store" });
-    if (!res.ok) return [];
-
-    const data = (await res.json()) as {
-      query?: { pages?: Record<string, WikimediaPageItem> };
-    };
-    const pages = Object.values(data.query?.pages ?? {});
-
-    return pages
-      .map((page): WebImageSearchResultItem | null => {
-        const info = page.imageinfo?.[0];
-        const imgUrl = info?.thumburl ?? info?.url;
-        if (!imgUrl) return null;
-
-        const cleanTitle = (page.title ?? query)
-          .replace(/^File:/i, "")
-          .replace(/\.[a-z0-9]+$/i, "")
-          .replace(/[_-]+/g, " ");
-
-        return {
-          id: `wiki-${page.pageid ?? Math.random()}`,
-          title: cleanTitle,
-          sourceLabel: "Web Commons",
-          thumbnailUrl: imgUrl,
-          imageUrl: imgUrl,
-        };
-      })
-      .filter((x): x is WebImageSearchResultItem => x !== null);
+    parsedUrl = new URL(targetUrl);
   } catch {
-    return [];
+    throw new Error("URL de imagem inválida.");
   }
+
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error("Protocolo de imagem não suportado.");
+  }
+
+  const response = await fetch(parsedUrl.toString(), {
+    method: "GET",
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      Accept: "image/jpeg,image/png,image/webp,image/gif,image/*;q=0.8",
+      Referer: `${parsedUrl.protocol}//${parsedUrl.host}/`,
+    },
+    redirect: "follow",
+    cache: "no-store",
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Servidor remoto recusou o download da imagem (HTTP ${response.status}).`
+    );
+  }
+
+  const rawContentType = (
+    response.headers.get("content-type")?.split(";")[0] ?? ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const contentType = rawContentType.startsWith("image/")
+    ? rawContentType
+    : "image/jpeg";
+
+  if (
+    rawContentType &&
+    !rawContentType.startsWith("image/") &&
+    rawContentType !== "application/octet-stream" &&
+    rawContentType !== "binary/octet-stream"
+  ) {
+    throw new Error(
+      `O recurso remoto não retornou uma imagem válida (Content-Type: ${rawContentType}).`
+    );
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuffer);
+
+  if (bytes.byteLength < 64) {
+    throw new Error("O buffer da imagem remota está vazio ou corrompido.");
+  }
+
+  return {
+    bytes,
+    contentType,
+  };
 }
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const rawQuery = (searchParams.get("q") ?? "").trim() || "musculação execução";
 
+  // 1. Same-Origin Binary Image Proxy for <img> tags (prevents third-party hotlink 403s in Vercel)
+  const proxyUrl = searchParams.get("proxyUrl")?.trim();
+  if (proxyUrl) {
+    try {
+      const { bytes, contentType } = await fetchRemoteImageAsBinary(proxyUrl);
+      const bodyBuffer = Buffer.from(bytes);
+
+      return new NextResponse(bodyBuffer, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(bodyBuffer.byteLength),
+          "Cache-Control": "public, max-age=3600, s-maxage=3600",
+        },
+      });
+    } catch (err) {
+      console.error("[LPS Image Proxy GET] Falha ao carregar miniatura:", err);
+      return NextResponse.json(
+        { error: "Falha ao carregar imagem via proxy." },
+        { status: 502 }
+      );
+    }
+  }
+
+  // 2. Official Web Image Search API
+  const rawQuery = (searchParams.get("q") ?? "").trim();
+  if (!rawQuery) {
+    return NextResponse.json({ items: [] });
+  }
+
+  const googleApiKey = (
+    process.env.GOOGLE_SEARCH_API_KEY ??
+    process.env.YOUTUBE_API_KEY ??
+    ""
+  ).trim();
+  const googleCx = (process.env.GOOGLE_SEARCH_CX ?? "").trim();
   const pexelsKey = (process.env.PEXELS_API_KEY ?? "").trim();
+  const unsplashKey = (process.env.UNSPLASH_ACCESS_KEY ?? "").trim();
+
+  const hasGoogleSearch = googleApiKey.length > 0 && googleCx.length > 0;
+  const hasPexels = pexelsKey.length > 0;
+  const hasUnsplash = unsplashKey.length > 0;
+
+  if (!hasGoogleSearch && !hasPexels && !hasUnsplash) {
+    return NextResponse.json(
+      {
+        error:
+          "Variáveis de ambiente de busca de imagens ausentes. Configure PEXELS_API_KEY, UNSPLASH_ACCESS_KEY ou (GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX).",
+        items: [],
+      },
+      { status: 500 }
+    );
+  }
+
   const collected: WebImageSearchResultItem[] = [];
 
-  // 1. Optional Pexels API if configured
-  if (pexelsKey) {
+  // Provider A: Official Google Custom Search JSON API (searchType=image)
+  if (hasGoogleSearch) {
     try {
-      const pexelsRes = await fetch(
-        `https://api.pexels.com/v1/search?query=${encodeURIComponent(
-          `${rawQuery} gym exercise`
-        )}&per_page=12&locale=pt-BR`,
-        {
-          headers: {
-            Authorization: pexelsKey,
-          },
-          cache: "no-store",
-        }
+      const googleUrl = new URL("https://www.googleapis.com/customsearch/v1");
+      googleUrl.searchParams.set("key", googleApiKey);
+      googleUrl.searchParams.set("cx", googleCx);
+      googleUrl.searchParams.set("searchType", "image");
+      googleUrl.searchParams.set("num", "10");
+      googleUrl.searchParams.set(
+        "q",
+        `${rawQuery} execução exercício musculação`
       );
+
+      const googleRes = await fetch(googleUrl.toString(), {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+
+      if (googleRes.ok) {
+        const googleData = (await googleRes.json()) as {
+          items?: GoogleCustomSearchImageItem[];
+        };
+
+        const items = googleData.items ?? [];
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const item = items[idx];
+          const fullUrl = item.link?.trim();
+          const thumbUrl = item.image?.thumbnailLink?.trim() || fullUrl;
+          if (fullUrl && thumbUrl) {
+            collected.push({
+              id: `google-img-${idx}-${Date.now()}`,
+              title: item.title ?? `${rawQuery} — Execução`,
+              sourceLabel: item.displayLink ?? "Google Images",
+              thumbnailUrl: buildProxiedThumbnailUrl(thumbUrl),
+              imageUrl: fullUrl,
+            });
+          }
+        }
+      } else {
+        const errBody = await googleRes.text().catch(() => "");
+        console.error(
+          "[LPS Image Search] Erro na Google Custom Search API:",
+          googleRes.status,
+          errBody
+        );
+      }
+    } catch (err) {
+      console.error(
+        "[LPS Image Search] Exceção na Google Custom Search API:",
+        err
+      );
+    }
+  }
+
+  // Provider B: Official Pexels API
+  if (hasPexels && collected.length < 12) {
+    try {
+      const pexelsUrl = new URL("https://api.pexels.com/v1/search");
+      pexelsUrl.searchParams.set("query", `${rawQuery} gym exercise`);
+      pexelsUrl.searchParams.set("per_page", "12");
+      pexelsUrl.searchParams.set("locale", "pt-BR");
+
+      const pexelsRes = await fetch(pexelsUrl.toString(), {
+        headers: {
+          Authorization: pexelsKey,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+      });
 
       if (pexelsRes.ok) {
         const pexelsData = (await pexelsRes.json()) as {
           photos?: PexelsPhotoItem[];
         };
         for (const photo of pexelsData.photos ?? []) {
-          const img = photo.src?.large ?? photo.src?.medium;
-          if (img) {
+          const fullImg = photo.src?.large ?? photo.src?.medium;
+          const thumbImg = photo.src?.medium ?? fullImg;
+          if (fullImg && thumbImg) {
             collected.push({
               id: `pexels-${photo.id}`,
               title: photo.alt || `${rawQuery} — Execução`,
-              sourceLabel: "Pexels Fitness",
-              thumbnailUrl: photo.src?.medium ?? img,
-              imageUrl: img,
+              sourceLabel: "Pexels API",
+              thumbnailUrl: buildProxiedThumbnailUrl(thumbImg),
+              imageUrl: fullImg,
             });
           }
         }
+      } else {
+        const errBody = await pexelsRes.text().catch(() => "");
+        console.error(
+          "[LPS Image Search] Erro na Pexels API:",
+          pexelsRes.status,
+          errBody
+        );
       }
     } catch (err) {
-      console.error("[LPS Image Search] Aviso Pexels API:", err);
+      console.error("[LPS Image Search] Exceção na Pexels API:", err);
     }
   }
 
-  // 2. Try DuckDuckGo Images
-  if (collected.length < 6) {
-    const ddgItems = await searchDuckDuckGoImages(
-      `${rawQuery} execução musculação`
-    );
-    collected.push(...ddgItems);
-  }
+  // Provider C: Official Unsplash API
+  if (hasUnsplash && collected.length < 12) {
+    try {
+      const unsplashUrl = new URL("https://api.unsplash.com/search/photos");
+      unsplashUrl.searchParams.set("query", `${rawQuery} gym workout`);
+      unsplashUrl.searchParams.set("per_page", "12");
+      unsplashUrl.searchParams.set("lang", "pt");
 
-  // 3. Try Wikimedia Commons Exercise Images
-  if (collected.length < 8) {
-    const wikiItems = await searchWikimediaExerciseImages(rawQuery);
-    collected.push(...wikiItems);
-  }
+      const unsplashRes = await fetch(unsplashUrl.toString(), {
+        headers: {
+          Authorization: `Client-ID ${unsplashKey}`,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+      });
 
-  // 4. Always append Curated Biomechanical Diagrams & HD Frames
-  const curated = getCuratedWebExerciseImages(rawQuery);
-  const combined = [...collected, ...curated].slice(0, 16);
+      if (unsplashRes.ok) {
+        const unsplashData = (await unsplashRes.json()) as {
+          results?: UnsplashPhotoItem[];
+        };
+        for (const photo of unsplashData.results ?? []) {
+          const fullImg = photo.urls?.regular ?? photo.urls?.small;
+          const thumbImg = photo.urls?.small ?? fullImg;
+          if (fullImg && thumbImg) {
+            collected.push({
+              id: `unsplash-${photo.id}`,
+              title:
+                photo.alt_description ||
+                photo.description ||
+                `${rawQuery} — Execução`,
+              sourceLabel: "Unsplash API",
+              thumbnailUrl: buildProxiedThumbnailUrl(thumbImg),
+              imageUrl: fullImg,
+            });
+          }
+        }
+      } else {
+        const errBody = await unsplashRes.text().catch(() => "");
+        console.error(
+          "[LPS Image Search] Erro na Unsplash API:",
+          unsplashRes.status,
+          errBody
+        );
+      }
+    } catch (err) {
+      console.error("[LPS Image Search] Exceção na Unsplash API:", err);
+    }
+  }
 
   return NextResponse.json({
-    items: combined,
+    items: collected.slice(0, 15),
   });
 }
 
 /**
- * Anti-Hotlink Server Proxy:
- * Downloads an external web image on the server (bypassing CORS & hotlink blocks)
- * and returns a clean Base64 Data URI so the client can convert it to a `Blob`,
- * upload it to Supabase Storage (`exercise-media`), and cache it in `Dexie.js`.
+ * Anti-Hotlink Serverless Proxy (Vercel Node.js Runtime):
+ * Downloads an external web image into a clean binary Buffer, validates its MIME header,
+ * and returns either a binary image stream or a validated Base64 Data URI for Blob ingestion.
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as { imageUrl?: string };
+    const body = (await request.json()) as {
+      imageUrl?: string;
+      responseType?: "binary" | "json";
+    };
     const targetUrl = (body.imageUrl ?? "").trim();
 
     if (!targetUrl) {
@@ -231,28 +347,28 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const response = await fetch(targetUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        Accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-      },
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      return NextResponse.json(
-        {
-          error: `Falha ao descarregar imagem remota (HTTP ${response.status}).`,
-        },
-        { status: 502 }
-      );
+    // Unwrap if the client passed an already-proxied relative URL
+    let resolvedUrl = targetUrl;
+    if (targetUrl.startsWith("/api/search-images")) {
+      const internalParams = new URL(targetUrl, "http://localhost").searchParams;
+      resolvedUrl = internalParams.get("proxyUrl") ?? targetUrl;
     }
 
-    const contentType =
-      response.headers.get("content-type")?.split(";")[0] || "image/jpeg";
-    const arrayBuffer = await response.arrayBuffer();
-    const base64 = Buffer.from(arrayBuffer).toString("base64");
+    const { bytes, contentType } = await fetchRemoteImageAsBinary(resolvedUrl);
+    const bodyBuffer = Buffer.from(bytes);
+
+    if (body.responseType === "binary") {
+      return new NextResponse(bodyBuffer, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(bodyBuffer.byteLength),
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    const base64 = bodyBuffer.toString("base64");
     const dataUrl = `data:${contentType};base64,${base64}`;
 
     return NextResponse.json({
@@ -268,7 +384,7 @@ export async function POST(request: NextRequest) {
             ? err.message
             : "Erro ao processar o Blob da imagem.",
       },
-      { status: 500 }
+      { status: 502 }
     );
   }
 }

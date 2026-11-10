@@ -68,7 +68,9 @@ async function normalizeImageToBlobAndDataUrl(
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const element = new Image();
-      element.crossOrigin = "anonymous";
+      if (/^https?:\/\//i.test(objectUrl)) {
+        element.crossOrigin = "anonymous";
+      }
       element.onload = () => resolve(element);
       element.onerror = () =>
         reject(new Error("Não foi possível decodificar a imagem selecionada."));
@@ -138,34 +140,47 @@ export async function processAndUploadExerciseImage(params: {
 
   let normalizedSource: Blob | string = source;
 
-  // Step 1: If source is an external HTTP(S) URL, download bytes via our server proxy (Anti-Hotlink)
-  if (typeof source === "string" && /^https?:\/\//i.test(source)) {
+  // Step 1: If source is an external HTTP(S) URL or proxied path, download binary Blob via our serverless proxy (Anti-Hotlink)
+  if (
+    typeof source === "string" &&
+    (/^https?:\/\//i.test(source) || source.startsWith("/api/search-images"))
+  ) {
     const proxyRes = await fetch("/api/search-images", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ imageUrl: source }),
+      body: JSON.stringify({
+        imageUrl: source,
+        responseType: "binary",
+      }),
     });
 
     if (!proxyRes.ok) {
+      const errJson = (await proxyRes.json().catch(() => null)) as {
+        error?: string;
+      } | null;
       throw new Error(
-        "Não foi possível descarregar o Blob da imagem externa com segurança."
+        errJson?.error ||
+          "Não foi possível descarregar o Blob da imagem externa com segurança."
       );
     }
 
-    const proxyPayload = (await proxyRes.json()) as {
-      dataUrl?: string;
-      error?: string;
-    };
-
-    if (!proxyPayload.dataUrl) {
-      throw new Error(
-        proxyPayload.error || "Resposta inválida ao processar Blob da imagem."
-      );
+    const contentType = proxyRes.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const proxyPayload = (await proxyRes.json()) as {
+        dataUrl?: string;
+        error?: string;
+      };
+      if (!proxyPayload.dataUrl) {
+        throw new Error(
+          proxyPayload.error || "Resposta inválida ao processar Blob da imagem."
+        );
+      }
+      normalizedSource = proxyPayload.dataUrl;
+    } else {
+      normalizedSource = await proxyRes.blob();
     }
-
-    normalizedSource = proxyPayload.dataUrl;
   }
 
   // Step 2: Normalize to clean Blob + Base64 Data URI for Dexie.js

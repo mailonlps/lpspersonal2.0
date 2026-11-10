@@ -125,23 +125,35 @@ export function ExecutionMediaInspector({
 
   const executeWebImageSearch = useCallback(async (queryText: string) => {
     const clean = queryText.trim();
+    if (!clean) {
+      setWebImageResults([]);
+      return;
+    }
     setIsSearchingWebImages(true);
     setMediaError(null);
     try {
       const response = await fetch(
-        `/api/search-images?q=${encodeURIComponent(clean)}`
+        `/api/search-images?q=${encodeURIComponent(clean)}`,
+        { cache: "no-store" }
       );
+      const data = (await response.json()) as {
+        items?: WebImageSearchResultItem[];
+        error?: string;
+      };
       if (response.ok) {
-        const data = (await response.json()) as {
-          items?: WebImageSearchResultItem[];
-        };
         setWebImageResults(data.items ?? []);
+      } else {
+        setWebImageResults([]);
+        if (data.error) {
+          setMediaError(data.error);
+        }
       }
     } catch (err) {
       console.error(
         "[LPS Media Inspector] Erro ao pesquisar imagens na web:",
         err
       );
+      setWebImageResults([]);
     } finally {
       setIsSearchingWebImages(false);
     }

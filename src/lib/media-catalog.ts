@@ -1,5 +1,3 @@
-import type { WebImageSearchResultItem } from "@/types/lps";
-
 const YOUTUBE_URL_REGEX =
   /(?:youtube(?:-nocookie)?\.com\/(?:[^/\n\s]+\/\S+\/|(?:v|e(?:mbed)?|shorts|live)\/|\S*?[?&]v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
 
@@ -85,43 +83,4 @@ export function buildOfflineBiomechanicsSvgDataUrl(
 </svg>`;
 
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
-export function getCuratedWebExerciseImages(
-  rawQuery: string
-): WebImageSearchResultItem[] {
-  const queryTitle = rawQuery.trim() || "Execução Biomecânica";
-
-  return [
-    {
-      id: "curated-diagram-primary",
-      title: `${queryTitle} — Diagrama Vetorial Onyx/Gold`,
-      sourceLabel: "LPS Biomechanics Lab",
-      thumbnailUrl: buildOfflineBiomechanicsSvgDataUrl(
-        queryTitle,
-        "Vetor Primário & Estabilidade",
-        "3010"
-      ),
-      imageUrl: buildOfflineBiomechanicsSvgDataUrl(
-        queryTitle,
-        "Vetor Primário & Estabilidade",
-        "3010"
-      ),
-    },
-    {
-      id: "curated-diagram-eccentric",
-      title: `${queryTitle} — Fase Excêntrica & Controle Articular`,
-      sourceLabel: "LPS Biomechanics Lab",
-      thumbnailUrl: buildOfflineBiomechanicsSvgDataUrl(
-        queryTitle,
-        "Controle Excêntrico Estrito",
-        "4010"
-      ),
-      imageUrl: buildOfflineBiomechanicsSvgDataUrl(
-        queryTitle,
-        "Controle Excêntrico Estrito",
-        "4010"
-      ),
-    },
-  ];
 }
