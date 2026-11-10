@@ -140,11 +140,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ items: [] });
   }
 
-  const googleApiKey = (
-    process.env.GOOGLE_SEARCH_API_KEY ??
-    process.env.YOUTUBE_API_KEY ??
-    ""
-  ).trim();
+  // Strictly use GOOGLE_SEARCH_API_KEY (never fallback to YOUTUBE_API_KEY)
+  const googleApiKey = (process.env.GOOGLE_SEARCH_API_KEY ?? "").trim();
   const googleCx = (process.env.GOOGLE_SEARCH_CX ?? "").trim();
   const pexelsKey = (process.env.PEXELS_API_KEY ?? "").trim();
   const unsplashKey = (process.env.UNSPLASH_ACCESS_KEY ?? "").trim();
@@ -157,7 +154,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         error:
-          "Variáveis de ambiente de busca de imagens ausentes. Configure PEXELS_API_KEY, UNSPLASH_ACCESS_KEY ou (GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX).",
+          "Variáveis de ambiente de busca de imagens ausentes. Configure GOOGLE_SEARCH_API_KEY e GOOGLE_SEARCH_CX.",
         items: [],
       },
       { status: 500 }
@@ -165,6 +162,7 @@ export async function GET(request: NextRequest) {
   }
 
   const collected: WebImageSearchResultItem[] = [];
+  let upstreamErrorDetail: string | null = null;
 
   // Provider A: Official Google Custom Search JSON API (searchType=image)
   if (hasGoogleSearch) {
@@ -179,7 +177,15 @@ export async function GET(request: NextRequest) {
         `${rawQuery} execução exercício musculação`
       );
 
+      console.log(
+        `[LPS Image Search] Google Custom Search -> endpoint: https://www.googleapis.com/customsearch/v1 | GOOGLE_SEARCH_API_KEY: ${googleApiKey.slice(
+          0,
+          4
+        )}... | GOOGLE_SEARCH_CX: ${googleCx.slice(0, 4)}...`
+      );
+
       const googleRes = await fetch(googleUrl.toString(), {
+        method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
       });
@@ -211,12 +217,17 @@ export async function GET(request: NextRequest) {
           googleRes.status,
           errBody
         );
+        upstreamErrorDetail = `Google Custom Search API retornou HTTP ${googleRes.status}.`;
       }
     } catch (err) {
       console.error(
         "[LPS Image Search] Exceção na Google Custom Search API:",
         err
       );
+      upstreamErrorDetail =
+        err instanceof Error
+          ? err.message
+          : "Exceção ao consultar Google Custom Search API.";
     }
   }
 
@@ -313,6 +324,16 @@ export async function GET(request: NextRequest) {
     } catch (err) {
       console.error("[LPS Image Search] Exceção na Unsplash API:", err);
     }
+  }
+
+  if (collected.length === 0 && upstreamErrorDetail) {
+    return NextResponse.json(
+      {
+        error: upstreamErrorDetail,
+        items: [],
+      },
+      { status: 502 }
+    );
   }
 
   return NextResponse.json({
