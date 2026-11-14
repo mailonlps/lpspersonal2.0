@@ -1,18 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   Award,
   CalendarCheck2,
-  CheckCircle2,
-  ChevronDown,
   Clock,
   Dumbbell,
   Flame,
   Layers,
   Link2,
-  Mail,
   Minus,
   Plus,
   Power,
@@ -22,7 +19,6 @@ import {
   Timer,
   TrendingUp,
   UserPlus,
-  Users,
   Zap,
 } from "lucide-react";
 import { AddAthleteModal } from "@/components/features/athletes/add-athlete-modal";
@@ -92,8 +88,6 @@ export function SplitWorkspace({
   const [isLoadingWorkout, setIsLoadingWorkout] = useState<boolean>(false);
   const [previewMobileMode, setPreviewMobileMode] = useState<boolean>(false);
   const [isAddAthleteModalOpen, setIsAddAthleteModalOpen] =
-    useState<boolean>(false);
-  const [isAthleteFlyoutOpen, setIsAthleteFlyoutOpen] =
     useState<boolean>(false);
   const [togglingAthleteId, setTogglingAthleteId] = useState<string | null>(
     null
@@ -194,12 +188,6 @@ export function SplitWorkspace({
   const progressPercentage = hasExercises
     ? Math.round((completedCount / exercises.length) * 100)
     : 0;
-
-  function handleSelectAthleteFromFlyout(athleteId: string) {
-    setSelectedAthleteId(athleteId);
-    notifyAthleteSelected(athleteId);
-    setIsAthleteFlyoutOpen(false);
-  }
 
   function handleAthleteCreated(newAthlete: AthleteRecord) {
     setAthletes((prev) => {
@@ -346,7 +334,7 @@ export function SplitWorkspace({
   ];
 
   return (
-    <div className="space-y-8">
+    <div className="w-full min-w-0 space-y-8 overflow-x-hidden">
       {/* Real-Time Executive KPI Row */}
       <section
         aria-label="Indicadores Executivos Reais"
@@ -384,203 +372,68 @@ export function SplitWorkspace({
         })}
       </section>
 
-      {/* Top Action & Athlete Flyout Context Bar */}
+      {/* Top Action & Active Athlete Context Bar */}
       <GlassCard
         padding="sm"
-        className="relative z-30 flex flex-wrap items-center justify-between gap-4"
+        className="flex flex-wrap items-center justify-between gap-4"
       >
-        {/* Interactive Flyout / Hover Menu Selector for Athletes */}
-        <div
-          className="relative"
-          onMouseEnter={() => setIsAthleteFlyoutOpen(true)}
-          onMouseLeave={() => setIsAthleteFlyoutOpen(false)}
-        >
-          <button
-            type="button"
-            onClick={() => setIsAthleteFlyoutOpen((prev) => !prev)}
-            aria-expanded={isAthleteFlyoutOpen}
-            className="group flex items-center gap-3 rounded-2xl border border-transparent px-2 py-1.5 text-left transition-all hover:border-gold/40 hover:bg-zinc-900/70"
-          >
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-gold/10 text-gold transition-transform group-hover:scale-105">
-              <Layers className="h-5 w-5" />
-            </div>
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-gold/10 text-gold">
+            <Layers className="h-5 w-5" />
+          </div>
 
-            <div>
-              {selectedAthleteRecord ? (
-                <>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-zinc-100 group-hover:text-gold">
-                      Atleta Selecionado: {selectedAthleteRecord.name}
+          <div className="min-w-0">
+            {selectedAthleteRecord ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="truncate text-sm font-semibold text-zinc-100">
+                    Atleta Selecionado: {selectedAthleteRecord.name}
+                  </h2>
+                  <span className="rounded-full border border-gold/40 bg-gold/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-gold">
+                    {selectedAthleteRecord.status}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={togglingAthleteId === selectedAthleteRecord.id}
+                    onClick={() =>
+                      void handleToggleAthleteStatus(selectedAthleteRecord)
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[10px] font-semibold text-zinc-400 transition-colors hover:border-gold/40 hover:text-gold"
+                  >
+                    <Power className="h-3 w-3 text-gold" />
+                    <span>
+                      {selectedAthleteRecord.status === "ativo"
+                        ? "Inativar"
+                        : "Reativar"}
                     </span>
-                    <span className="rounded-full border border-gold/40 bg-gold/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-gold">
-                      {selectedAthleteRecord.status}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[10px] font-semibold text-zinc-300 group-hover:border-gold/40 group-hover:text-gold">
-                      <Users className="h-3 w-3 text-gold" />
-                      <span>Trocar Atleta ({activeAthletesCount})</span>
-                      <ChevronDown
-                        className={cn(
-                          "h-3 w-3 transition-transform duration-150",
-                          isAthleteFlyoutOpen && "rotate-180 text-gold"
-                        )}
-                      />
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-xs text-zinc-400">
-                    E-mail:{" "}
-                    <strong className="text-zinc-200">
-                      {selectedAthleteRecord.email}
-                    </strong>{" "}
-                    • {exercises.length} exercício(s) prescrito(s) na ficha
-                    ativa
-                  </p>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-zinc-100">
-                      Nenhum atleta sob a sua gestão
-                    </span>
-                    <span className="rounded-full border border-gold/40 bg-gold/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-gold">
-                      Base Limpa
-                    </span>
-                  </div>
-                  <p className="text-xs text-zinc-400">
-                    Treinador:{" "}
-                    <strong className="text-zinc-200">{trainerName}</strong> •
-                    Cadastre o seu primeiro atleta para iniciar a operação.
-                  </p>
-                </>
-              )}
-            </div>
-          </button>
-
-          {/* FLOATING FLYOUT MENU (Opens on Hover or Click) */}
-          <AnimatePresence>
-            {isAthleteFlyoutOpen ? (
-              <motion.div
-                initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 6, scale: 0.98 }}
-                transition={{ duration: 0.16 }}
-                className="absolute left-0 top-full z-50 pt-2"
-              >
-                <div className="w-[340px] sm:w-[400px] rounded-2xl border border-gold/45 bg-zinc-950/95 p-4 shadow-2xl backdrop-blur-2xl space-y-3">
-                  <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2.5">
-                    <div>
-                      <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gold">
-                        Seletor Rápido • Flyout
-                      </span>
-                      <h3 className="text-xs font-bold text-zinc-100">
-                        Atletas Ativos ({activeAthletesCount})
-                      </h3>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsAthleteFlyoutOpen(false);
-                        setIsAddAthleteModalOpen(true);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl border border-gold/40 bg-gold/15 px-2.5 py-1 text-[11px] font-bold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
-                    >
-                      <UserPlus className="h-3 w-3" />
-                      <span>Novo Atleta</span>
-                    </button>
-                  </div>
-
-                  {athletes.length === 0 ? (
-                    <div className="py-6 text-center space-y-2">
-                      <p className="text-xs text-zinc-400">
-                        Nenhum atleta registado na carteira.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-                      {athletes.map((athlete) => {
-                        const isSelected =
-                          selectedAthleteRecord?.id === athlete.id;
-                        const isActive = athlete.status === "ativo";
-
-                        return (
-                          <div
-                            key={athlete.id}
-                            onClick={() =>
-                              handleSelectAthleteFromFlyout(athlete.id)
-                            }
-                            className={cn(
-                              "group flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition-all",
-                              isSelected
-                                ? "border-gold bg-gold/15 shadow-gold-sm"
-                                : "border-zinc-800/80 bg-zinc-900/70 hover:border-gold/40 hover:bg-zinc-900"
-                            )}
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <div
-                                className={cn(
-                                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border text-xs font-bold",
-                                  isActive
-                                    ? "border-gold/50 bg-gold/10 text-gold"
-                                    : "border-zinc-800 bg-zinc-900 text-zinc-500"
-                                )}
-                              >
-                                {athlete.name.slice(0, 2).toUpperCase()}
-                              </div>
-
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <p
-                                    className={cn(
-                                      "truncate text-xs font-bold",
-                                      isActive
-                                        ? "text-zinc-100"
-                                        : "line-through text-zinc-500"
-                                    )}
-                                  >
-                                    {athlete.name}
-                                  </p>
-                                  {isSelected ? (
-                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-gold" />
-                                  ) : null}
-                                </div>
-                                <p className="flex items-center gap-1 truncate text-[11px] text-zinc-400">
-                                  <Mail className="h-2.5 w-2.5 shrink-0 text-zinc-500" />
-                                  <span className="truncate">
-                                    {athlete.email}
-                                  </span>
-                                </p>
-                              </div>
-                            </div>
-
-                            <button
-                              type="button"
-                              disabled={togglingAthleteId === athlete.id}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                void handleToggleAthleteStatus(athlete);
-                              }}
-                              title={
-                                isActive ? "Inativar atleta" : "Reativar atleta"
-                              }
-                              className={cn(
-                                "inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors",
-                                isActive
-                                  ? "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-red-900/60 hover:text-red-300"
-                                  : "border-gold/40 bg-gold/10 text-gold hover:bg-gold/20"
-                              )}
-                            >
-                              <Power className="h-3 w-3" />
-                              <span>{isActive ? "Inativar" : "Reativar"}</span>
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  </button>
                 </div>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
+                <p className="mt-0.5 truncate text-xs text-zinc-400">
+                  E-mail:{" "}
+                  <strong className="text-zinc-200">
+                    {selectedAthleteRecord.email}
+                  </strong>{" "}
+                  • {exercises.length} exercício(s) prescrito(s) na ficha ativa
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Nenhum atleta sob a sua gestão
+                  </h2>
+                  <span className="rounded-full border border-gold/40 bg-gold/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-gold">
+                    Base Limpa
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Treinador:{" "}
+                  <strong className="text-zinc-200">{trainerName}</strong> •
+                  Cadastre o seu primeiro atleta para iniciar a operação.
+                </p>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -606,10 +459,10 @@ export function SplitWorkspace({
         </div>
       </GlassCard>
 
-      {/* FULL-WIDTH WORKOUT ENGINEERING ("Sala de Comando" 100% Width) */}
+      {/* FULL-WIDTH WORKOUT ENGINEERING ("Sala de Comando" 100% Elastic Width, Zero Horizontal Overflow) */}
       <div
         className={cn(
-          "w-full",
+          "flex-1 w-full min-w-0 overflow-x-hidden transition-all duration-300 ease-in-out",
           previewMobileMode ? "hidden" : "hidden lg:block"
         )}
       >
@@ -619,14 +472,14 @@ export function SplitWorkspace({
             variant="default"
             badgeText="Engenharia de Treino • 100% Full-Width"
             title="Selecione ou Cadastre um Atleta"
-            description="Utilize o Menu Flutuante (Flyout) no topo ou na barra lateral para selecionar um atleta ativo, ou cadastre o seu primeiro aluno para abrir a Engenharia de Treino em tela cheia."
+            description="Passe o rato sobre o botão 'Sala de Comando' na barra lateral para selecionar um atleta ativo via Flyout Menu, ou cadastre o seu primeiro aluno."
             actionLabel="Cadastrar Primeiro Atleta"
             actionIcon={<Sparkles className="h-4 w-4" />}
             onAction={() => setIsAddAthleteModalOpen(true)}
             className="min-h-[420px] w-full"
           />
         ) : (
-          <div className="w-full">
+          <div className="w-full min-w-0 overflow-x-hidden">
             <WorkoutPrescriptionBuilder
               athlete={selectedAthleteRecord}
               workout={activeWorkout}
