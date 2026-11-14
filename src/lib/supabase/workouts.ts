@@ -246,7 +246,7 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
 
   const metaMap: WorkoutsMetadataMap = readLocalFallbackWorkouts();
 
-  // 1. Try querying public.workouts in PostgreSQL
+  // 1. Try querying public.workouts in PostgreSQL (JSONB content architecture)
   const { data: workoutRows, error: workoutErr } = await supabase
     .from("workouts")
     .select("*")
@@ -254,93 +254,52 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
     .order("created_at", { ascending: false })
     .limit(1);
 
-  if (!workoutErr) {
-    let activeWorkout: WorkoutRecord | null = null;
+  if (!workoutErr && workoutRows && workoutRows.length > 0) {
+    const first = workoutRows[0] as Record<string, unknown>;
+    const activeWorkout: WorkoutRecord = {
+      id: String(first.id),
+      athlete_id: String(first.athlete_id ?? athleteId),
+      trainer_id: String(first.trainer_id ?? user.id),
+      title: String(
+        first.name ?? first.title ?? "Microciclo A • Hipertrofia & Força"
+      ),
+      status: first.status === "arquivado" ? "arquivado" : "ativo",
+      created_at: String(first.created_at ?? new Date().toISOString()),
+    };
 
-    if (workoutRows && workoutRows.length > 0) {
-      const first = workoutRows[0];
-      activeWorkout = {
-        id: String(first.id),
-        athlete_id: String(first.athlete_id),
-        trainer_id: String(first.trainer_id ?? user.id),
-        title: String(
-          first.title ?? first.name ?? "Microciclo A • Hipertrofia & Força"
-        ),
-        status: first.status === "arquivado" ? "arquivado" : "ativo",
-        created_at: String(first.created_at ?? new Date().toISOString()),
-      };
-    } else {
-      const { data: createdWorkout, error: createErr } = await supabase
-        .from("workouts")
-        .insert({
-          athlete_id: athleteId,
-          trainer_id: user.id,
-          title: "Microciclo A • Hipertrofia & Força",
-          status: "ativo",
-        })
-        .select("*")
-        .single();
+    const rawContent = first.content as
+      | { exercises?: unknown[]; workoutTitle?: string }
+      | null
+      | undefined;
 
-      if (!createErr && createdWorkout) {
-        activeWorkout = {
-          id: String(createdWorkout.id),
-          athlete_id: String(createdWorkout.athlete_id),
-          trainer_id: String(createdWorkout.trainer_id ?? user.id),
-          title: String(
-            createdWorkout.title ?? "Microciclo A • Hipertrofia & Força"
-          ),
-          status: "ativo",
-          created_at: String(
-            createdWorkout.created_at ?? new Date().toISOString()
-          ),
-        };
-      }
+    let mappedExercises: ExercisePrescription[] = [];
+
+    if (rawContent && Array.isArray(rawContent.exercises)) {
+      mappedExercises = rawContent.exercises
+        .map((row, idx) =>
+          mapExerciseRow(row as Record<string, unknown>, idx)
+        )
+        .sort((a, b) => a.order - b.order);
+    } else if (metaMap[athleteId]?.exercises?.length) {
+      mappedExercises = [...metaMap[athleteId].exercises].sort(
+        (a, b) => a.order - b.order
+      );
     }
 
-    if (activeWorkout) {
-      const { data: exerciseRows, error: exErr } = await supabase
-        .from("exercises")
-        .select("*")
-        .eq("workout_id", activeWorkout.id);
+    const { count } = await supabase
+      .from("workouts")
+      .select("*", { count: "exact", head: true });
 
-      const metaExercisesMap = new Map<string, ExercisePrescription>();
-      for (const metaEx of metaMap[athleteId]?.exercises ?? []) {
-        metaExercisesMap.set(metaEx.id, metaEx);
-      }
+    await syncMetadataBundle(athleteId, {
+      workout: activeWorkout,
+      exercises: mappedExercises,
+    });
 
-      let mappedExercises: ExercisePrescription[] = [];
-
-      if (!exErr && Array.isArray(exerciseRows) && exerciseRows.length > 0) {
-        mappedExercises = exerciseRows
-          .map((row, idx) => {
-            const mapped = mapExerciseRow(row as Record<string, unknown>, idx);
-            const metaFallback = metaExercisesMap.get(mapped.id);
-            return {
-              ...mapped,
-              supersetId: mapped.supersetId ?? metaFallback?.supersetId ?? null,
-              videoId: mapped.videoId ?? metaFallback?.videoId ?? null,
-              imageUrl: mapped.imageUrl ?? metaFallback?.imageUrl ?? null,
-            };
-          })
-          .sort((a, b) => a.order - b.order);
-      } else if (metaMap[athleteId]?.exercises?.length) {
-        mappedExercises = [...metaMap[athleteId].exercises].sort(
-          (a, b) => a.order - b.order
-        );
-      }
-
-      const { count } = await supabase
-        .from("workouts")
-        .select("*", { count: "exact", head: true });
-
-      await cacheWorkoutLocally(activeWorkout, mappedExercises);
-
-      return {
-        workout: activeWorkout,
-        exercises: mappedExercises,
-        totalWorkoutsCount: count ?? 1,
-      };
-    }
+    return {
+      workout: activeWorkout,
+      exercises: mappedExercises,
+      totalWorkoutsCount: count ?? 1,
+    };
   }
 
   // 2. Fallback to user_metadata.lps_workouts if SQL migration hasn't been executed yet

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnimatePresence, Reorder, motion, type PanInfo } from "framer-motion";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
@@ -11,15 +12,18 @@ import {
   GripVertical,
   Layers,
   Link2,
+  Loader2,
   Minus,
   MoreVertical,
   Plus,
+  Save,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   Unlink,
   Zap,
 } from "lucide-react";
+import { useAthleteSelection } from "@/components/features/navigation/app-shell";
 import { GlassCard } from "@/components/ui/glass-card";
 import { GoldButton } from "@/components/ui/gold-button";
 import { LpsPulse } from "@/components/ui/lps-pulse";
@@ -96,6 +100,7 @@ export function WorkoutPrescriptionBuilder({
   isLoadingWorkout,
   onExercisesChange,
 }: WorkoutPrescriptionBuilderProps) {
+  const athleteSelection = useAthleteSelection();
   const [selectedExerciseId, setSelectedExerciseId] = useState<string>(
     exercises[0]?.id ?? ""
   );
@@ -103,6 +108,13 @@ export function WorkoutPrescriptionBuilder({
   const [customMuscleGroup, setCustomMuscleGroup] =
     useState<string>("Cadeia Principal");
   const [isSavingAsync, setIsSavingAsync] = useState<boolean>(false);
+  const [isSavingPrescription, setIsSavingPrescription] =
+    useState<boolean>(false);
+  const [saveFeedback, setSaveFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+  const feedbackTimeoutRef = useRef<number | null>(null);
 
   // Free Drag-and-Drop Attachment State (Loose Exercise -> Existing Block Container)
   const [draggingLooseExerciseId, setDraggingLooseExerciseId] = useState<
@@ -424,6 +436,102 @@ export function WorkoutPrescriptionBuilder({
     setIsSavingAsync(false);
   }
 
+  function showToastFeedback(type: "success" | "error", message: string) {
+    if (feedbackTimeoutRef.current) {
+      window.clearTimeout(feedbackTimeoutRef.current);
+    }
+    setSaveFeedback({ type, message });
+    feedbackTimeoutRef.current = window.setTimeout(() => {
+      setSaveFeedback(null);
+    }, 4500);
+  }
+
+  async function handleSavePrescription() {
+    const targetAthleteId = (
+      athleteSelection?.selectedAthleteId ||
+      athlete?.id ||
+      ""
+    ).trim();
+
+    if (!targetAthleteId) {
+      showToastFeedback(
+        "error",
+        "Selecione um atleta no Flyout Menu antes de salvar a prescrição."
+      );
+      return;
+    }
+
+    setIsSavingPrescription(true);
+    setSaveFeedback(null);
+
+    try {
+      const workoutTitle =
+        workout?.title ?? "Microciclo A • Hipertrofia & Força";
+
+      const serializedBlocks = blocks.map((block) => ({
+        blockKey: block.blockKey,
+        blockNumber: block.blockNumber,
+        kindLabel: block.kindLabel,
+        supersetId: block.supersetId,
+        restSecondsAtEnd: block.restSecondsAtEnd,
+        items: block.items.map((item) => ({
+          displayCode: item.displayCode,
+          isLastInBlock: item.isLastInBlock,
+          exercise: item.exercise,
+        })),
+      }));
+
+      const response = await fetch("/api/workouts/save", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workoutId: workout?.id,
+          selectedAthleteId: targetAthleteId,
+          name: workoutTitle,
+          content: {
+            workoutTitle,
+            athleteId: targetAthleteId,
+            athleteName:
+              athleteSelection?.selectedAthlete?.name ?? athlete?.name ?? "",
+            blocks: serializedBlocks,
+            exercises,
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      });
+
+      const result = (await response.json()) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+      };
+
+      if (!response.ok || result.error) {
+        showToastFeedback(
+          "error",
+          result.error ?? "Erro ao salvar a prescrição no Supabase."
+        );
+        return;
+      }
+
+      showToastFeedback(
+        "success",
+        result.message ?? "Treino salvo com sucesso!"
+      );
+    } catch (err) {
+      showToastFeedback(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Falha de comunicação ao salvar o treino."
+      );
+    } finally {
+      setIsSavingPrescription(false);
+    }
+  }
+
   if (isLoadingWorkout) {
     return (
       <GlassCard
@@ -438,6 +546,45 @@ export function WorkoutPrescriptionBuilder({
 
   return (
     <div className="space-y-6">
+      {/* Visual Toast Notification for Save Prescription */}
+      <AnimatePresence>
+        {saveFeedback ? (
+          <motion.div
+            key="workout-save-toast"
+            initial={{ opacity: 0, y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            transition={{ duration: 0.2 }}
+            className="fixed bottom-6 right-6 z-[120] max-w-md"
+          >
+            <div
+              className={cn(
+                "flex items-center gap-3 rounded-2xl border px-4 py-3.5 shadow-2xl backdrop-blur-2xl",
+                saveFeedback.type === "success"
+                  ? "border-gold/60 bg-zinc-950/95 text-zinc-100 shadow-gold-sm"
+                  : "border-red-500/60 bg-zinc-950/95 text-red-200"
+              )}
+            >
+              {saveFeedback.type === "success" ? (
+                <CheckCircle2 className="h-5 w-5 shrink-0 text-gold" />
+              ) : (
+                <AlertCircle className="h-5 w-5 shrink-0 text-red-400" />
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-bold uppercase tracking-wider text-gold">
+                  {saveFeedback.type === "success"
+                    ? "Engenharia de Treino"
+                    : "Atenção"}
+                </p>
+                <p className="mt-0.5 text-sm font-semibold">
+                  {saveFeedback.message}
+                </p>
+              </div>
+            </div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
       {/* 1. Builder Header & Base Exercise Catalog */}
       <GlassCard variant="default" padding="lg" className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-4">
@@ -450,22 +597,42 @@ export function WorkoutPrescriptionBuilder({
             </h3>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-1.5 text-xs">
-            {isSavingAsync ? (
-              <>
-                <LpsPulse size="sm" />
-                <span className="font-medium text-gold">
-                  A gravar no Supabase...
-                </span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="h-3.5 w-3.5 text-gold" />
-                <span className="font-medium text-zinc-300">
-                  Sincronizado • RLS
-                </span>
-              </>
-            )}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-1.5 text-xs">
+              {isSavingAsync ? (
+                <>
+                  <LpsPulse size="sm" />
+                  <span className="font-medium text-gold">
+                    A gravar no Supabase...
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5 text-gold" />
+                  <span className="font-medium text-zinc-300">
+                    Sincronizado • RLS
+                  </span>
+                </>
+              )}
+            </div>
+
+            <GoldButton
+              type="button"
+              variant="primary"
+              disabled={isSavingPrescription}
+              onClick={() => void handleSavePrescription()}
+              icon={
+                isSavingPrescription ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )
+              }
+            >
+              {isSavingPrescription
+                ? "Salvando Prescrição..."
+                : "Salvar Prescrição"}
+            </GoldButton>
           </div>
         </div>
 
@@ -1323,6 +1490,42 @@ export function WorkoutPrescriptionBuilder({
           </motion.div>
         ) : null}
       </AnimatePresence>
+
+      {/* Footer Save Prescription Bar */}
+      <GlassCard
+        variant="default"
+        padding="md"
+        className="flex flex-wrap items-center justify-between gap-4"
+      >
+        <div className="min-w-0">
+          <p className="text-xs font-semibold uppercase tracking-wider text-gold">
+            Motor de Persistência • Supabase JSONB
+          </p>
+          <p className="mt-0.5 text-xs text-zinc-400">
+            Atleta vinculado:{" "}
+            <strong className="text-zinc-200">{athlete.name}</strong> •{" "}
+            {exercises.length} exercício(s) configurado(s) no microciclo.
+          </p>
+        </div>
+
+        <GoldButton
+          type="button"
+          variant="primary"
+          disabled={isSavingPrescription}
+          onClick={() => void handleSavePrescription()}
+          icon={
+            isSavingPrescription ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )
+          }
+        >
+          {isSavingPrescription
+            ? "Salvando Prescrição..."
+            : "Salvar Prescrição"}
+        </GoldButton>
+      </GlassCard>
     </div>
   );
 }
