@@ -150,6 +150,7 @@ function mapExerciseRow(
   const rawBlockType = row.block_type ?? row.blockType;
   const rawWorkTime = row.work_time ?? row.workTime;
   const rawRestTime = row.rest_time ?? row.restTime;
+  const rawCycleRestTime = row.cycle_rest_time ?? row.cycleRestTime;
   const rawRounds = row.rounds;
 
   const isInterval =
@@ -183,7 +184,7 @@ function mapExerciseRow(
       rawWorkTime !== undefined && rawWorkTime !== null
         ? Number(rawWorkTime)
         : isInterval
-          ? 20
+          ? 45
           : undefined,
     restTime:
       rawRestTime !== undefined && rawRestTime !== null
@@ -191,11 +192,17 @@ function mapExerciseRow(
         : isInterval
           ? 10
           : undefined,
+    cycleRestTime:
+      rawCycleRestTime !== undefined && rawCycleRestTime !== null
+        ? Number(rawCycleRestTime)
+        : isInterval
+          ? 30
+          : undefined,
     rounds:
       rawRounds !== undefined && rawRounds !== null
         ? Number(rawRounds)
         : isInterval
-          ? 8
+          ? 3
           : undefined,
     videoId:
       typeof rawVideoId === "string" && rawVideoId.trim().length > 0

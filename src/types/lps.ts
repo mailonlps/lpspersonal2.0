@@ -32,6 +32,14 @@ export interface WorkoutRecord {
 
 export type WorkoutBlockType = "strength" | "interval";
 
+export interface IntervalBlockConfig {
+  id: string;
+  workTime: number;
+  restTime: number;
+  cycleRestTime: number;
+  rounds: number;
+}
+
 export interface ExercisePrescription {
   id: string;
   workoutId?: string;
@@ -50,6 +58,7 @@ export interface ExercisePrescription {
   blockType?: WorkoutBlockType;
   workTime?: number;
   restTime?: number;
+  cycleRestTime?: number;
   rounds?: number;
   videoId?: string | null;
   imageUrl?: string | null;

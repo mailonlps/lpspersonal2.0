@@ -1,4 +1,8 @@
-import type { ExercisePrescription, WorkoutBlockType } from "@/types/lps";
+import type {
+  ExercisePrescription,
+  IntervalBlockConfig,
+  WorkoutBlockType,
+} from "@/types/lps";
 
 export type BiomechanicalBlockKind =
   | "single"
@@ -25,13 +29,43 @@ export interface ExerciseBlock {
   kindLabel: string;
   workTime: number;
   restTime: number;
+  cycleRestTime: number;
   rounds: number;
+  estimatedTotalSeconds: number;
   restSecondsAtEnd: number;
   allCompletedInGym: boolean;
   items: AnnotatedExerciseItem[];
 }
 
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+export function calculateIntervalBlockTotalSeconds(params: {
+  exercisesCount: number;
+  workTime: number;
+  restTime: number;
+  cycleRestTime: number;
+  rounds: number;
+}): number {
+  const { exercisesCount, workTime, restTime, cycleRestTime, rounds } = params;
+  if (exercisesCount <= 0 || rounds <= 0) return 0;
+
+  const cleanWork = Math.max(0, workTime);
+  const cleanRest = Math.max(0, restTime);
+  const cleanCycleRest = Math.max(0, cycleRestTime);
+  const cleanRounds = Math.max(1, rounds);
+
+  const singleRoundSeconds = exercisesCount * (cleanWork + cleanRest);
+  const betweenCyclesSeconds = Math.max(0, cleanRounds - 1) * cleanCycleRest;
+
+  return singleRoundSeconds * cleanRounds + betweenCyclesSeconds;
+}
+
+export function formatDurationMmSs(totalSeconds: number): string {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+}
 
 /**
  * Dynamic biomechanical nomenclature based on exercise count in the same superset_id:
@@ -53,7 +87,7 @@ export function getBlockKind(
       kindLabel:
         count >= 2
           ? `BLOCO INTERVALADO • CIRCUITO (${count})`
-          : "BLOCO INTERVALADO • TABATA",
+          : "BLOCO INTERVALADO",
     };
   }
   if (count <= 1) {
@@ -101,27 +135,40 @@ function isExerciseInterval(ex: ExercisePrescription): boolean {
 
 /**
  * Groups exercises sharing the same non-null `supersetId` into cohesive blocks,
- * cleans up orphan singletons for standard strength blocks (while preserving
- * single-exercise interval/Tabata blocks), and generates biomechanical numbering (`#1`, `#2A`, `#2B`...).
+ * preserves empty or populated `IntervalBlockConfig` containers, and calculates
+ * automatic total estimated duration for interval blocks.
  */
 export function buildBiomechanicalBlocks(
-  rawExercises: ExercisePrescription[]
+  rawExercises: ExercisePrescription[],
+  intervalContainers: IntervalBlockConfig[] = []
 ): {
   blocks: ExerciseBlock[];
   normalizedExercises: ExercisePrescription[];
 } {
-  if (rawExercises.length === 0) {
+  if (rawExercises.length === 0 && intervalContainers.length === 0) {
     return { blocks: [], normalizedExercises: [] };
+  }
+
+  const containerMap = new Map<string, IntervalBlockConfig>();
+  for (const container of intervalContainers) {
+    if (container && container.id) {
+      containerMap.set(container.id, container);
+    }
   }
 
   const rawGroups: {
     supersetId: string | null;
     exercises: ExercisePrescription[];
+    isIntervalContainer?: boolean;
   }[] = [];
 
   const supersetGroupMap = new Map<
     string,
-    { supersetId: string | null; exercises: ExercisePrescription[] }
+    {
+      supersetId: string | null;
+      exercises: ExercisePrescription[];
+      isIntervalContainer?: boolean;
+    }
   >();
 
   for (const item of rawExercises) {
@@ -140,6 +187,8 @@ export function buildBiomechanicalBlocks(
         const newGroup = {
           supersetId: cleanSupersetId,
           exercises: [item],
+          isIntervalContainer:
+            containerMap.has(cleanSupersetId) || isExerciseInterval(item),
         };
         supersetGroupMap.set(cleanSupersetId, newGroup);
         rawGroups.push(newGroup);
@@ -152,13 +201,28 @@ export function buildBiomechanicalBlocks(
     }
   }
 
+  // Append any empty Interval Block containers that do not yet have exercises
+  for (const container of intervalContainers) {
+    if (container && container.id && !supersetGroupMap.has(container.id)) {
+      const emptyGroup = {
+        supersetId: container.id,
+        exercises: [],
+        isIntervalContainer: true,
+      };
+      supersetGroupMap.set(container.id, emptyGroup);
+      rawGroups.push(emptyGroup);
+    }
+  }
+
   const normalizedExercises: ExercisePrescription[] = [];
   const blocks: ExerciseBlock[] = [];
   let flatOrderCounter = 0;
 
   rawGroups.forEach((group, groupIndex) => {
     const blockNumber = groupIndex + 1;
-    const isInterval = group.exercises.some(isExerciseInterval);
+    const isInterval =
+      Boolean(group.isIntervalContainer) ||
+      group.exercises.some(isExerciseInterval);
     const blockType: WorkoutBlockType = isInterval ? "interval" : "strength";
     const isMulti = group.exercises.length >= 2;
 
@@ -170,23 +234,47 @@ export function buildBiomechanicalBlocks(
         ? group.supersetId ?? generateSupersetId()
         : null;
 
+    const containerConfig = effectiveSupersetId
+      ? containerMap.get(effectiveSupersetId)
+      : undefined;
+
     const firstWithTiming = group.exercises.find(
       (ex) =>
         typeof ex.workTime === "number" ||
         typeof ex.restTime === "number" ||
+        typeof ex.cycleRestTime === "number" ||
         typeof ex.rounds === "number"
     );
 
     const workTime = isInterval
-      ? Math.max(1, Number(firstWithTiming?.workTime ?? 20))
+      ? Math.max(
+          1,
+          Number(containerConfig?.workTime ?? firstWithTiming?.workTime ?? 45)
+        )
       : 0;
     const restTime = isInterval
-      ? Math.max(0, Number(firstWithTiming?.restTime ?? 10))
+      ? Math.max(
+          0,
+          Number(containerConfig?.restTime ?? firstWithTiming?.restTime ?? 10)
+        )
       : Number(
           group.exercises[group.exercises.length - 1]?.restSeconds ?? 90
         );
+    const cycleRestTime = isInterval
+      ? Math.max(
+          0,
+          Number(
+            containerConfig?.cycleRestTime ??
+              firstWithTiming?.cycleRestTime ??
+              30
+          )
+        )
+      : 0;
     const rounds = isInterval
-      ? Math.max(1, Number(firstWithTiming?.rounds ?? 8))
+      ? Math.max(
+          1,
+          Number(containerConfig?.rounds ?? firstWithTiming?.rounds ?? 3)
+        )
       : Number(group.exercises[0]?.sets ?? 4);
 
     const { kind, kindLabel } = getBlockKind(
@@ -209,6 +297,7 @@ export function buildBiomechanicalBlocks(
           blockType,
           workTime: isInterval ? workTime : ex.workTime,
           restTime: isInterval ? restTime : ex.restTime,
+          cycleRestTime: isInterval ? cycleRestTime : ex.cycleRestTime,
           rounds: isInterval ? rounds : ex.rounds,
           sets: isInterval ? rounds : ex.sets,
           reps: isInterval ? `${workTime}s` : ex.reps,
@@ -229,14 +318,26 @@ export function buildBiomechanicalBlocks(
 
     const lastExercise = items[items.length - 1]?.exercise;
     const restSecondsAtEnd = isInterval
-      ? restTime
+      ? cycleRestTime
       : lastExercise?.restSeconds ?? 90;
-    const allCompletedInGym = items.every((item) =>
-      Boolean(item.exercise.completedInGym)
-    );
+    const allCompletedInGym =
+      items.length > 0 &&
+      items.every((item) => Boolean(item.exercise.completedInGym));
+
+    const estimatedTotalSeconds = isInterval
+      ? calculateIntervalBlockTotalSeconds({
+          exercisesCount: items.length,
+          workTime,
+          restTime,
+          cycleRestTime,
+          rounds,
+        })
+      : 0;
 
     blocks.push({
-      blockKey: effectiveSupersetId ?? `single-${items[0].exercise.id}`,
+      blockKey:
+        effectiveSupersetId ??
+        `single-${items[0]?.exercise.id ?? blockNumber}`,
       blockNumber,
       supersetId: effectiveSupersetId,
       blockType,
@@ -244,7 +345,9 @@ export function buildBiomechanicalBlocks(
       kindLabel,
       workTime,
       restTime,
+      cycleRestTime,
       rounds,
+      estimatedTotalSeconds,
       restSecondsAtEnd,
       allCompletedInGym,
       items,
@@ -281,6 +384,9 @@ export function flattenBlocksToExercises(
         blockType: block.blockType,
         workTime: isInterval ? block.workTime : item.exercise.workTime,
         restTime: isInterval ? block.restTime : item.exercise.restTime,
+        cycleRestTime: isInterval
+          ? block.cycleRestTime
+          : item.exercise.cycleRestTime,
         rounds: isInterval ? block.rounds : item.exercise.rounds,
       });
     }
@@ -335,6 +441,9 @@ export function attachExerciseToBlock(
           blockType: targetBlock.blockType,
           workTime: isTargetInterval ? targetBlock.workTime : undefined,
           restTime: isTargetInterval ? targetBlock.restTime : undefined,
+          cycleRestTime: isTargetInterval
+            ? targetBlock.cycleRestTime
+            : undefined,
           rounds: isTargetInterval ? targetBlock.rounds : undefined,
         })),
         {
@@ -343,6 +452,9 @@ export function attachExerciseToBlock(
           blockType: targetBlock.blockType,
           workTime: isTargetInterval ? targetBlock.workTime : undefined,
           restTime: isTargetInterval ? targetBlock.restTime : undefined,
+          cycleRestTime: isTargetInterval
+            ? targetBlock.cycleRestTime
+            : undefined,
           rounds: isTargetInterval ? targetBlock.rounds : undefined,
         },
       ];
@@ -368,7 +480,7 @@ export function attachExerciseToBlock(
         kind,
         kindLabel,
         restSecondsAtEnd: isTargetInterval
-          ? targetBlock.restTime
+          ? targetBlock.cycleRestTime
           : updatedItems[updatedItems.length - 1]?.exercise.restSeconds ?? 90,
         allCompletedInGym: updatedItems.every((i) =>
           Boolean(i.exercise.completedInGym)
@@ -379,7 +491,7 @@ export function attachExerciseToBlock(
       const remainingItems = block.items.filter(
         (item) => item.exercise.id !== exerciseId
       );
-      if (remainingItems.length > 0) {
+      if (remainingItems.length > 0 || block.blockType === "interval") {
         nextBlocks.push({
           ...block,
           items: remainingItems,
@@ -406,6 +518,7 @@ export function detachExerciseFromBlock(
           blockType: "strength" as const,
           workTime: undefined,
           restTime: undefined,
+          cycleRestTime: undefined,
           rounds: undefined,
           sets: ex.sets || 4,
           reps: ex.reps?.endsWith("s") ? "8-10" : ex.reps || "8-10",
@@ -416,31 +529,41 @@ export function detachExerciseFromBlock(
 }
 
 /**
- * Updates `workTime`, `restTime`, or `rounds` for all exercises inside a given Interval Block.
+ * Updates `workTime`, `restTime`, `cycleRestTime`, or `rounds` for all exercises inside a given Interval Block.
  */
 export function updateIntervalBlockVariables(
   exercises: ExercisePrescription[],
   supersetId: string,
-  patch: { workTime?: number; restTime?: number; rounds?: number }
+  patch: {
+    workTime?: number;
+    restTime?: number;
+    cycleRestTime?: number;
+    rounds?: number;
+  }
 ): ExercisePrescription[] {
   const updated = exercises.map((ex) => {
     if (ex.supersetId !== supersetId) return ex;
     const nextWork =
       patch.workTime !== undefined
         ? Math.max(1, patch.workTime)
-        : ex.workTime ?? 20;
+        : ex.workTime ?? 45;
     const nextRest =
       patch.restTime !== undefined
         ? Math.max(0, patch.restTime)
         : ex.restTime ?? 10;
+    const nextCycleRest =
+      patch.cycleRestTime !== undefined
+        ? Math.max(0, patch.cycleRestTime)
+        : ex.cycleRestTime ?? 30;
     const nextRounds =
-      patch.rounds !== undefined ? Math.max(1, patch.rounds) : ex.rounds ?? 8;
+      patch.rounds !== undefined ? Math.max(1, patch.rounds) : ex.rounds ?? 3;
 
     return {
       ...ex,
       blockType: "interval" as const,
       workTime: nextWork,
       restTime: nextRest,
+      cycleRestTime: nextCycleRest,
       rounds: nextRounds,
       sets: nextRounds,
       reps: `${nextWork}s`,
@@ -452,17 +575,23 @@ export function updateIntervalBlockVariables(
 }
 
 /**
- * Converts an existing block (single or superset) into a "Bloco Intervalado" (Tabata/Circuito)
+ * Converts an existing block (single or superset) into a "Bloco Intervalado"
  * or back to a standard strength block.
  */
 export function toggleBlockIntervalMode(
   blocks: ExerciseBlock[],
   targetBlockKey: string,
-  defaults: { workTime?: number; restTime?: number; rounds?: number } = {}
+  defaults: {
+    workTime?: number;
+    restTime?: number;
+    cycleRestTime?: number;
+    rounds?: number;
+  } = {}
 ): ExercisePrescription[] {
-  const workTime = defaults.workTime ?? 20;
+  const workTime = defaults.workTime ?? 45;
   const restTime = defaults.restTime ?? 10;
-  const rounds = defaults.rounds ?? 8;
+  const cycleRestTime = defaults.cycleRestTime ?? 30;
+  const rounds = defaults.rounds ?? 3;
 
   const nextBlocks = blocks.map((block) => {
     if (block.blockKey !== targetBlockKey) return block;
@@ -480,6 +609,7 @@ export function toggleBlockIntervalMode(
       supersetId: nextSupersetId,
       workTime: becomeInterval ? workTime : 0,
       restTime: becomeInterval ? restTime : 90,
+      cycleRestTime: becomeInterval ? cycleRestTime : 0,
       rounds: becomeInterval ? rounds : 4,
       items: block.items.map((item) => ({
         ...item,
@@ -491,6 +621,7 @@ export function toggleBlockIntervalMode(
             : "strength") as WorkoutBlockType,
           workTime: becomeInterval ? workTime : undefined,
           restTime: becomeInterval ? restTime : undefined,
+          cycleRestTime: becomeInterval ? cycleRestTime : undefined,
           rounds: becomeInterval ? rounds : undefined,
           sets: becomeInterval ? rounds : 4,
           reps: becomeInterval ? `${workTime}s` : "8-10",
@@ -542,6 +673,7 @@ export function ungroupSupersetBlock(
           blockType: "strength" as const,
           workTime: undefined,
           restTime: undefined,
+          cycleRestTime: undefined,
           rounds: undefined,
           sets: ex.sets || 4,
           reps: ex.reps?.endsWith("s") ? "8-10" : ex.reps || "8-10",

@@ -35,6 +35,7 @@ import {
   buildBiomechanicalBlocks,
   detachExerciseFromBlock,
   flattenBlocksToExercises,
+  formatDurationMmSs,
   generateIntervalBlockId,
   getNextBlockKindLabel,
   swapExercisesInsideBlock,
@@ -54,6 +55,7 @@ import {
 import type {
   AthleteRecord,
   ExercisePrescription,
+  IntervalBlockConfig,
   WorkoutRecord,
 } from "@/types/lps";
 import { cn } from "@/lib/utils";
@@ -109,6 +111,13 @@ export function WorkoutPrescriptionBuilder({
   const [selectedExerciseId, setSelectedExerciseId] = useState<string>(
     exercises[0]?.id ?? ""
   );
+  const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
+  const [intervalContainers, setIntervalContainers] = useState<
+    IntervalBlockConfig[]
+  >([]);
+  const [inlineExerciseInputs, setInlineExerciseInputs] = useState<
+    Record<string, string>
+  >({});
   const [customExerciseName, setCustomExerciseName] = useState<string>("");
   const [customMuscleGroup, setCustomMuscleGroup] =
     useState<string>("Cadeia Principal");
@@ -138,13 +147,67 @@ export function WorkoutPrescriptionBuilder({
   const dropTargetBlockKeyRef = useRef<string | null>(null);
   const supersetContainerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const blockDropZoneRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastWorkoutIdRef = useRef<string | undefined>(workout?.id);
 
   const structureTimeoutRef = useRef<number | null>(null);
   const variableTimeoutRef = useRef<number | null>(null);
 
+  // Hydrate intervalContainers when workout changes or exercises with interval supersetId exist
+  useEffect(() => {
+    if (lastWorkoutIdRef.current !== workout?.id) {
+      lastWorkoutIdRef.current = workout?.id;
+      const hydrated: IntervalBlockConfig[] = [];
+      const seen = new Set<string>();
+      for (const ex of exercises) {
+        if (
+          ex.supersetId &&
+          (ex.blockType === "interval" ||
+            ex.supersetId.startsWith("interval-")) &&
+          !seen.has(ex.supersetId)
+        ) {
+          seen.add(ex.supersetId);
+          hydrated.push({
+            id: ex.supersetId,
+            workTime: ex.workTime ?? 45,
+            restTime: ex.restTime ?? 10,
+            cycleRestTime: ex.cycleRestTime ?? 30,
+            rounds: ex.rounds ?? 3,
+          });
+        }
+      }
+      setIntervalContainers(hydrated);
+      setSelectedBlockKey(null);
+      return;
+    }
+
+    setIntervalContainers((prev) => {
+      const nextMap = new Map<string, IntervalBlockConfig>();
+      for (const cfg of prev) {
+        nextMap.set(cfg.id, cfg);
+      }
+      for (const ex of exercises) {
+        if (
+          ex.supersetId &&
+          (ex.blockType === "interval" || ex.supersetId.startsWith("interval-"))
+        ) {
+          if (!nextMap.has(ex.supersetId)) {
+            nextMap.set(ex.supersetId, {
+              id: ex.supersetId,
+              workTime: ex.workTime ?? 45,
+              restTime: ex.restTime ?? 10,
+              cycleRestTime: ex.cycleRestTime ?? 30,
+              rounds: ex.rounds ?? 3,
+            });
+          }
+        }
+      }
+      return Array.from(nextMap.values());
+    });
+  }, [workout?.id, exercises]);
+
   const { blocks } = useMemo(
-    () => buildBiomechanicalBlocks(exercises),
-    [exercises]
+    () => buildBiomechanicalBlocks(exercises, intervalContainers),
+    [exercises, intervalContainers]
   );
 
   // Close 3-dots menu on Escape or outside click
@@ -183,6 +246,15 @@ export function WorkoutPrescriptionBuilder({
     }
   }, [exercises, selectedExerciseId]);
 
+  const selectedIntervalBlock = useMemo(() => {
+    if (!selectedBlockKey) return null;
+    return (
+      blocks.find(
+        (b) => b.blockKey === selectedBlockKey && b.blockType === "interval"
+      ) ?? null
+    );
+  }, [blocks, selectedBlockKey]);
+
   const selectedAnnotated = useMemo(() => {
     for (const block of blocks) {
       for (const item of block.items) {
@@ -191,8 +263,10 @@ export function WorkoutPrescriptionBuilder({
         }
       }
     }
-    if (blocks[0]?.items[0]) {
-      return { item: blocks[0].items[0], block: blocks[0] };
+    for (const block of blocks) {
+      if (block.items[0]) {
+        return { item: block.items[0], block };
+      }
     }
     return null;
   }, [blocks, selectedExerciseId]);
@@ -226,8 +300,12 @@ export function WorkoutPrescriptionBuilder({
       template,
     });
 
-    const { normalizedExercises } = buildBiomechanicalBlocks(updatedList);
+    const { normalizedExercises } = buildBiomechanicalBlocks(
+      updatedList,
+      intervalContainers
+    );
     onExercisesChange(normalizedExercises);
+    setSelectedBlockKey(null);
     setSelectedExerciseId(exercise.id);
     setIsSavingAsync(false);
   }
@@ -252,25 +330,42 @@ export function WorkoutPrescriptionBuilder({
     await handleAddTemplate(customTemplate);
   }
 
-  async function handleCreateIntervalBlock() {
-    if (!workout) return;
+  function handleCreateIntervalBlock() {
+    const newIntervalId = generateIntervalBlockId();
+    const newContainer: IntervalBlockConfig = {
+      id: newIntervalId,
+      workTime: 45,
+      restTime: 10,
+      cycleRestTime: 30,
+      rounds: 3,
+    };
+    setIntervalContainers((prev) => [...prev, newContainer]);
+    setSelectedBlockKey(newIntervalId);
+  }
+
+  async function handleInlineAddExerciseToIntervalBlock(
+    block: ExerciseBlock,
+    rawName: string
+  ) {
+    const trimmedName = rawName.trim();
+    if (!trimmedName || !workout) return;
+
+    const targetSupersetId = block.supersetId ?? block.blockKey;
+    setInlineExerciseInputs((prev) => ({
+      ...prev,
+      [block.blockKey]: "",
+    }));
     setIsSavingAsync(true);
 
-    const intervalSupersetId = generateIntervalBlockId();
-    const initialExerciseName =
-      customExerciseName.trim() || "Circuito Metabólico / Tabata";
-    const initialMuscleGroup =
-      customMuscleGroup.trim() || "Condicionamento / HIIT";
-
     const template: BaseExerciseTemplate = {
-      name: initialExerciseName,
-      muscleGroup: initialMuscleGroup,
-      sets: 8,
-      reps: "20s",
+      name: trimmedName,
+      muscleGroup: "Circuito Intervalado",
+      sets: block.rounds,
+      reps: `${block.workTime}s`,
       loadKg: 0,
-      restSeconds: 10,
+      restSeconds: block.restTime,
       cadence: "MAX",
-      rpeTarget: 9.0,
+      rpeTarget: 8.5,
     };
 
     const { exercise, updatedList } = await addExerciseToSupabaseWorkout({
@@ -283,47 +378,87 @@ export function WorkoutPrescriptionBuilder({
       item.id === exercise.id
         ? {
             ...item,
-            supersetId: intervalSupersetId,
+            supersetId: targetSupersetId,
             blockType: "interval" as const,
-            workTime: 20,
-            restTime: 10,
-            rounds: 8,
-            sets: 8,
-            reps: "20s",
-            restSeconds: 10,
+            workTime: block.workTime,
+            restTime: block.restTime,
+            cycleRestTime: block.cycleRestTime,
+            rounds: block.rounds,
+            sets: block.rounds,
+            reps: `${block.workTime}s`,
+            restSeconds: block.restTime,
           }
         : item
     );
 
-    const { normalizedExercises } = buildBiomechanicalBlocks(enrichedList);
+    const { normalizedExercises } = buildBiomechanicalBlocks(
+      enrichedList,
+      intervalContainers
+    );
     onExercisesChange(normalizedExercises);
+    setSelectedBlockKey(null);
     setSelectedExerciseId(exercise.id);
-    if (customExerciseName.trim()) {
-      setCustomExerciseName("");
-    }
     scheduleStructureSync(normalizedExercises);
     setIsSavingAsync(false);
   }
 
   function handleUpdateIntervalBlock(
     supersetId: string | null,
-    patch: { workTime?: number; restTime?: number; rounds?: number }
+    patch: {
+      workTime?: number;
+      restTime?: number;
+      cycleRestTime?: number;
+      rounds?: number;
+    }
   ) {
     if (!supersetId) return;
-    const updatedList = updateIntervalBlockVariables(
-      exercises,
-      supersetId,
-      patch
+    setIntervalContainers((prev) =>
+      prev.map((cfg) =>
+        cfg.id === supersetId
+          ? {
+              ...cfg,
+              workTime: patch.workTime ?? cfg.workTime,
+              restTime: patch.restTime ?? cfg.restTime,
+              cycleRestTime: patch.cycleRestTime ?? cfg.cycleRestTime,
+              rounds: patch.rounds ?? cfg.rounds,
+            }
+          : cfg
+      )
     );
-    onExercisesChange(updatedList);
-    scheduleStructureSync(updatedList);
+
+    const hasExercisesInBlock = exercises.some(
+      (ex) => ex.supersetId === supersetId
+    );
+    if (hasExercisesInBlock) {
+      const updatedList = updateIntervalBlockVariables(
+        exercises,
+        supersetId,
+        patch
+      );
+      onExercisesChange(updatedList);
+      scheduleStructureSync(updatedList);
+    }
   }
 
   function handleToggleBlockInterval(blockKey: string) {
+    const targetBlock = blocks.find((b) => b.blockKey === blockKey);
+    if (!targetBlock) return;
+
+    if (targetBlock.blockType === "interval" && targetBlock.supersetId) {
+      const removedId = targetBlock.supersetId;
+      setIntervalContainers((prev) =>
+        prev.filter((cfg) => cfg.id !== removedId)
+      );
+      if (selectedBlockKey === blockKey) {
+        setSelectedBlockKey(null);
+      }
+    }
+
     const toggledList = toggleBlockIntervalMode(blocks, blockKey, {
-      workTime: 20,
+      workTime: 45,
       restTime: 10,
-      rounds: 8,
+      cycleRestTime: 30,
+      rounds: 3,
     });
     onExercisesChange(toggledList);
     scheduleStructureSync(toggledList);
@@ -350,6 +485,7 @@ export function WorkoutPrescriptionBuilder({
       targetBlockKey
     );
     onExercisesChange(attachedList);
+    setSelectedBlockKey(null);
     setSelectedExerciseId(exerciseId);
     setOpenMenuExerciseId(null);
     scheduleStructureSync(attachedList);
@@ -363,6 +499,12 @@ export function WorkoutPrescriptionBuilder({
 
   function handleUngroupBlock(supersetId: string | null) {
     if (!supersetId) return;
+    setIntervalContainers((prev) =>
+      prev.filter((cfg) => cfg.id !== supersetId)
+    );
+    if (selectedBlockKey === supersetId) {
+      setSelectedBlockKey(null);
+    }
     const ungroupedList = ungroupSupersetBlock(exercises, supersetId);
     onExercisesChange(ungroupedList);
     scheduleStructureSync(ungroupedList);
@@ -499,7 +641,10 @@ export function WorkoutPrescriptionBuilder({
     if (!workout) return;
 
     const rawRemaining = exercises.filter((item) => item.id !== exerciseId);
-    const { normalizedExercises } = buildBiomechanicalBlocks(rawRemaining);
+    const { normalizedExercises } = buildBiomechanicalBlocks(
+      rawRemaining,
+      intervalContainers
+    );
 
     onExercisesChange(normalizedExercises);
     setIsSavingAsync(true);
@@ -559,8 +704,15 @@ export function WorkoutPrescriptionBuilder({
         supersetId: block.supersetId,
         workTime: block.workTime,
         restTime: block.restTime,
+        cycleRestTime: block.cycleRestTime,
         rounds: block.rounds,
+        estimatedTotalSeconds: block.estimatedTotalSeconds,
         restSecondsAtEnd: block.restSecondsAtEnd,
+        exercises: block.items.map((item) => ({
+          displayCode: item.displayCode,
+          isLastInBlock: item.isLastInBlock,
+          ...item.exercise,
+        })),
         items: block.items.map((item) => ({
           displayCode: item.displayCode,
           isLastInBlock: item.isLastInBlock,
@@ -889,11 +1041,23 @@ export function WorkoutPrescriptionBuilder({
                             "space-y-3 transition-all duration-150",
                             isDropTarget
                               ? "border-gold bg-gold/10 ring-2 ring-gold/60 shadow-gold-md"
-                              : "border-gold/55 bg-zinc-900/85 shadow-gold-sm"
+                              : selectedBlockKey === block.blockKey
+                                ? "border-gold bg-zinc-900/95 ring-1 ring-gold/50 shadow-gold-sm"
+                                : "border-gold/55 bg-zinc-900/85 shadow-gold-sm"
                           )}
                         >
-                          {/* Superset / Interval GlassCard Dynamic Header */}
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gold/25 pb-2.5">
+                          {/* Superset / Interval GlassCard Clean Container Header */}
+                          <div
+                            onClick={() => {
+                              if (isIntervalBlock) {
+                                setSelectedBlockKey(block.blockKey);
+                              }
+                            }}
+                            className={cn(
+                              "flex flex-wrap items-center justify-between gap-2 border-b border-gold/25 pb-2.5",
+                              isIntervalBlock && "cursor-pointer"
+                            )}
+                          >
                             <div className="flex items-center gap-2.5">
                               <div className="flex h-8 w-8 cursor-grab items-center justify-center rounded-lg border border-gold/50 bg-gold/15 text-gold active:cursor-grabbing">
                                 <GripVertical className="h-4 w-4" />
@@ -915,11 +1079,22 @@ export function WorkoutPrescriptionBuilder({
                                   )
                                 </span>
                                 {isIntervalBlock ? (
-                                  <span className="inline-flex items-center gap-1 rounded-md border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] font-bold text-gold">
-                                    <Repeat className="h-3 w-3" />
-                                    {block.workTime}s Ação / {block.restTime}s Pausa
-                                    • {block.rounds} Ciclos
-                                  </span>
+                                  <>
+                                    <span className="inline-flex items-center gap-1 rounded-md border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] font-bold text-gold">
+                                      <Repeat className="h-3 w-3" />
+                                      {block.workTime}s Ação / {block.restTime}s
+                                      Pausa • {block.rounds} Rounds
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700/90 bg-zinc-950/90 px-2 py-0.5 text-[11px] font-bold text-zinc-200">
+                                      <Timer className="h-3 w-3 text-gold" />
+                                      Tempo Total Estimado:{" "}
+                                      <strong className="text-gold">
+                                        {formatDurationMmSs(
+                                          block.estimatedTotalSeconds
+                                        )}
+                                      </strong>
+                                    </span>
+                                  </>
                                 ) : (
                                   <span className="text-[11px] font-medium text-zinc-400">
                                     Descanso final: {block.restSecondsAtEnd}s
@@ -929,369 +1104,284 @@ export function WorkoutPrescriptionBuilder({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleToggleBlockInterval(block.blockKey)
-                                }
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-gold/40 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
-                              >
-                                <Timer className="h-3 w-3" />
-                                <span>
-                                  {isIntervalBlock
-                                    ? "Voltar p/ Bloco de Força"
-                                    : "Converter em Intervalado"}
-                                </span>
-                              </button>
+                              {isIntervalBlock ? (
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setSelectedBlockKey(block.blockKey);
+                                  }}
+                                  className={cn(
+                                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors",
+                                    selectedBlockKey === block.blockKey
+                                      ? "border-gold bg-gold text-zinc-950"
+                                      : "border-gold/40 bg-zinc-950/90 text-gold hover:bg-gold hover:text-zinc-950"
+                                  )}
+                                >
+                                  <SlidersHorizontal className="h-3 w-3" />
+                                  <span>Configurar no Inspetor</span>
+                                </button>
+                              ) : null}
+
+                              {block.items.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    handleToggleBlockInterval(block.blockKey);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-gold/40 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
+                                >
+                                  <Timer className="h-3 w-3" />
+                                  <span>
+                                    {isIntervalBlock
+                                      ? "Voltar p/ Bloco de Força"
+                                      : "Converter em Intervalado"}
+                                  </span>
+                                </button>
+                              ) : null}
 
                               <button
                                 type="button"
-                                onClick={() =>
-                                  handleUngroupBlock(block.supersetId)
-                                }
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleUngroupBlock(block.supersetId);
+                                }}
                                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold"
                               >
                                 <Unlink className="h-3 w-3 text-gold" />
-                                <span>Desagrupar Bloco</span>
+                                <span>
+                                  {block.items.length === 0
+                                    ? "Remover Container"
+                                    : "Desagrupar Bloco"}
+                                </span>
                               </button>
                             </div>
                           </div>
 
-                          {/* INTERVAL ENGINE CONFIGURATION BAR (Work / Rest / Rounds) */}
+                          {/* Linked Exercises Spine inside the Block Container */}
+                          {block.items.length === 0 ? (
+                            <div
+                              onClick={() => setSelectedBlockKey(block.blockKey)}
+                              className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-gold/35 bg-zinc-950/60 px-4 py-4 text-center transition-colors hover:border-gold/60"
+                            >
+                              <p className="text-xs font-semibold text-zinc-200">
+                                Container de Bloco Intervalado Vazio
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-zinc-400">
+                                Adicione exercícios abaixo (digite e dê Enter) ou
+                                arraste exercícios da lista para calcular o tempo
+                                total automaticamente.
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="relative ml-3 border-l-2 border-gold/60 pl-4 space-y-2.5">
+                              {block.items.map((annotated) => {
+                                const {
+                                  exercise,
+                                  displayCode,
+                                  subIndex,
+                                  isLastInBlock,
+                                } = annotated;
+                                const isFocused =
+                                  selectedBlockKey === null &&
+                                  selectedExercise?.id === exercise.id;
+
+                                return (
+                                  <div
+                                    key={exercise.id}
+                                    onClick={() => {
+                                      setSelectedBlockKey(null);
+                                      setSelectedExerciseId(exercise.id);
+                                    }}
+                                    className={cn(
+                                      "relative flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition-all",
+                                      isFocused
+                                        ? "border-gold bg-zinc-950 shadow-gold-sm"
+                                        : "border-zinc-800/90 bg-zinc-950/75 hover:border-zinc-700"
+                                    )}
+                                  >
+                                    {/* Horizontal Gold Node Connector to Spine */}
+                                    <span
+                                      aria-hidden="true"
+                                      className="absolute -left-4 top-1/2 h-0.5 w-4 -translate-y-1/2 bg-gold/60"
+                                    />
+
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="rounded-md border border-gold/50 bg-gold/20 px-2 py-0.5 text-xs font-bold text-gold">
+                                          {displayCode}
+                                        </span>
+                                        <p className="truncate text-sm font-bold text-zinc-100">
+                                          {exercise.name}
+                                        </p>
+                                      </div>
+
+                                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                                        <span>{exercise.muscleGroup}</span>
+                                        <span>•</span>
+                                        {isIntervalBlock ? (
+                                          <span className="font-semibold text-gold">
+                                            {block.workTime}s Ação /{" "}
+                                            {block.restTime}s Pausa •{" "}
+                                            {block.rounds} Rounds
+                                          </span>
+                                        ) : (
+                                          <>
+                                            <span className="font-semibold text-zinc-200">
+                                              {exercise.sets} séries x{" "}
+                                              {exercise.reps}
+                                            </span>
+                                            <span>•</span>
+                                            {isLastInBlock ? (
+                                              <span className="font-semibold text-gold">
+                                                Descanso do Bloco:{" "}
+                                                {exercise.restSeconds}s
+                                              </span>
+                                            ) : (
+                                              <span className="inline-flex items-center gap-1 text-gold/90">
+                                                <Zap className="h-3 w-3" />
+                                                Transição imediata (0s)
+                                              </span>
+                                            )}
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      <div className="mr-1.5 text-right">
+                                        <p className="text-sm font-bold text-gold">
+                                          {exercise.loadKg} kg
+                                        </p>
+                                        {!isIntervalBlock ? (
+                                          <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                            RPE {exercise.rpeTarget}
+                                          </p>
+                                        ) : null}
+                                      </div>
+
+                                      {/* Internal Swap Up / Down within the Block */}
+                                      <div className="flex flex-col gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={subIndex === 0}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            handleSwapInsideBlock(
+                                              block.blockKey,
+                                              subIndex,
+                                              subIndex - 1
+                                            );
+                                          }}
+                                          aria-label="Mover para cima no bloco"
+                                          className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
+                                        >
+                                          <ArrowUp className="h-3 w-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isLastInBlock}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            handleSwapInsideBlock(
+                                              block.blockKey,
+                                              subIndex,
+                                              subIndex + 1
+                                            );
+                                          }}
+                                          aria-label="Mover para baixo no bloco"
+                                          className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
+                                        >
+                                          <ArrowDown className="h-3 w-3" />
+                                        </button>
+                                      </div>
+
+                                      {/* Detach single exercise from block */}
+                                      <button
+                                        type="button"
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          handleDetachExercise(exercise.id);
+                                        }}
+                                        title="Soltar exercício deste bloco"
+                                        aria-label="Soltar exercício deste bloco"
+                                        className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
+                                      >
+                                        <Unlink className="h-3.5 w-3.5" />
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          void handleRemoveExercise(exercise.id);
+                                        }}
+                                        title="Remover exercício"
+                                        aria-label="Remover exercício"
+                                        className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Criação Inline (Adição Rápida) inside Interval Block */}
                           {isIntervalBlock ? (
-                            <div className="grid grid-cols-1 gap-3 rounded-xl border border-gold/35 bg-zinc-950/90 p-3 sm:grid-cols-3">
-                              {/* Tempo de Ação (Work) */}
-                              <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/70 px-3 py-2">
-                                <div className="min-w-0">
-                                  <p className="text-[10px] font-bold uppercase tracking-wider text-gold">
-                                    Tempo de Ação (Work)
-                                  </p>
-                                  <p className="text-[11px] text-zinc-400">
-                                    Em segundos (s)
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          workTime: Math.max(
-                                            5,
-                                            block.workTime - 5
-                                          ),
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-xs font-bold text-zinc-300 hover:border-gold/40 hover:text-gold"
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    step={1}
-                                    aria-label="Tempo de Ação (Work) em segundos"
-                                    value={block.workTime}
-                                    onChange={(e) =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          workTime: Math.max(
-                                            1,
-                                            Number(e.target.value) || 1
-                                          ),
-                                        }
-                                      )
-                                    }
-                                    className="h-8 w-16 rounded-lg border border-gold/40 bg-zinc-950 text-center text-xs font-bold text-gold focus:border-gold focus:outline-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          workTime: block.workTime + 5,
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-gold/40 bg-gold/15 text-xs font-bold text-gold hover:bg-gold hover:text-zinc-950"
-                                  >
-                                    +
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Tempo de Pausa (Rest) */}
-                              <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/70 px-3 py-2">
-                                <div className="min-w-0">
-                                  <p className="text-[10px] font-bold uppercase tracking-wider text-gold">
-                                    Tempo de Pausa (Rest)
-                                  </p>
-                                  <p className="text-[11px] text-zinc-400">
-                                    Em segundos (s)
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          restTime: Math.max(
-                                            0,
-                                            block.restTime - 5
-                                          ),
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-xs font-bold text-zinc-300 hover:border-gold/40 hover:text-gold"
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    step={1}
-                                    aria-label="Tempo de Pausa (Rest) em segundos"
-                                    value={block.restTime}
-                                    onChange={(e) =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          restTime: Math.max(
-                                            0,
-                                            Number(e.target.value) || 0
-                                          ),
-                                        }
-                                      )
-                                    }
-                                    className="h-8 w-16 rounded-lg border border-gold/40 bg-zinc-950 text-center text-xs font-bold text-gold focus:border-gold focus:outline-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          restTime: block.restTime + 5,
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-gold/40 bg-gold/15 text-xs font-bold text-gold hover:bg-gold hover:text-zinc-950"
-                                  >
-                                    +
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Número de Ciclos (Rounds) */}
-                              <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/70 px-3 py-2">
-                                <div className="min-w-0">
-                                  <p className="text-[10px] font-bold uppercase tracking-wider text-gold">
-                                    Número de Ciclos (Rounds)
-                                  </p>
-                                  <p className="text-[11px] text-zinc-400">
-                                    Repetições do circuito
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          rounds: Math.max(1, block.rounds - 1),
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950 text-xs font-bold text-zinc-300 hover:border-gold/40 hover:text-gold"
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    step={1}
-                                    aria-label="Número de Ciclos (Rounds)"
-                                    value={block.rounds}
-                                    onChange={(e) =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          rounds: Math.max(
-                                            1,
-                                            Number(e.target.value) || 1
-                                          ),
-                                        }
-                                      )
-                                    }
-                                    className="h-8 w-16 rounded-lg border border-gold/40 bg-zinc-950 text-center text-xs font-bold text-gold focus:border-gold focus:outline-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateIntervalBlock(
-                                        block.supersetId,
-                                        {
-                                          rounds: block.rounds + 1,
-                                        }
-                                      )
-                                    }
-                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-gold/40 bg-gold/15 text-xs font-bold text-gold hover:bg-gold hover:text-zinc-950"
-                                  >
-                                    +
-                                  </button>
-                                </div>
-                              </div>
+                            <div
+                              onClick={(event) => event.stopPropagation()}
+                              className="flex items-center gap-2 pt-1"
+                            >
+                              <input
+                                type="text"
+                                value={
+                                  inlineExerciseInputs[block.blockKey] ?? ""
+                                }
+                                onChange={(e) =>
+                                  setInlineExerciseInputs((prev) => ({
+                                    ...prev,
+                                    [block.blockKey]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleInlineAddExerciseToIntervalBlock(
+                                      block,
+                                      inlineExerciseInputs[block.blockKey] ?? ""
+                                    );
+                                  }
+                                }}
+                                placeholder="Adição rápida: digite o exercício (ex: Flexão) e dê Enter..."
+                                className="h-9 flex-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold/30"
+                              />
+                              <GoldButton
+                                type="button"
+                                variant="secondary"
+                                disabled={
+                                  !(
+                                    inlineExerciseInputs[block.blockKey] ?? ""
+                                  ).trim()
+                                }
+                                onClick={() =>
+                                  void handleInlineAddExerciseToIntervalBlock(
+                                    block,
+                                    inlineExerciseInputs[block.blockKey] ?? ""
+                                  )
+                                }
+                                icon={<Plus className="h-3.5 w-3.5 text-gold" />}
+                                className="h-9 shrink-0 px-3 text-xs"
+                              >
+                                Injetar
+                              </GoldButton>
                             </div>
                           ) : null}
 
-                          {/* Linked Exercises Spine inside the Superset Block */}
-                          <div className="relative ml-3 border-l-2 border-gold/60 pl-4 space-y-2.5">
-                            {block.items.map((annotated) => {
-                              const {
-                                exercise,
-                                displayCode,
-                                subIndex,
-                                isLastInBlock,
-                              } = annotated;
-                              const isFocused =
-                                selectedExercise?.id === exercise.id;
-
-                              return (
-                                <div
-                                  key={exercise.id}
-                                  onClick={() =>
-                                    setSelectedExerciseId(exercise.id)
-                                  }
-                                  className={cn(
-                                    "relative flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition-all",
-                                    isFocused
-                                      ? "border-gold bg-zinc-950 shadow-gold-sm"
-                                      : "border-zinc-800/90 bg-zinc-950/75 hover:border-zinc-700"
-                                  )}
-                                >
-                                  {/* Horizontal Gold Node Connector to Spine */}
-                                  <span
-                                    aria-hidden="true"
-                                    className="absolute -left-4 top-1/2 h-0.5 w-4 -translate-y-1/2 bg-gold/60"
-                                  />
-
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="rounded-md border border-gold/50 bg-gold/20 px-2 py-0.5 text-xs font-bold text-gold">
-                                        {displayCode}
-                                      </span>
-                                      <p className="truncate text-sm font-bold text-zinc-100">
-                                        {exercise.name}
-                                      </p>
-                                    </div>
-
-                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-                                      <span>{exercise.muscleGroup}</span>
-                                      <span>•</span>
-                                      <span className="font-semibold text-zinc-200">
-                                        {exercise.sets} séries x {exercise.reps}
-                                      </span>
-                                      <span>•</span>
-                                      {isLastInBlock ? (
-                                        <span className="font-semibold text-gold">
-                                          Descanso do Bloco:{" "}
-                                          {exercise.restSeconds}s
-                                        </span>
-                                      ) : (
-                                        <span className="inline-flex items-center gap-1 text-gold/90">
-                                          <Zap className="h-3 w-3" />
-                                          Transição imediata (0s)
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  <div className="flex shrink-0 items-center gap-1.5">
-                                    <div className="mr-1.5 text-right">
-                                      <p className="text-sm font-bold text-gold">
-                                        {exercise.loadKg} kg
-                                      </p>
-                                      <p className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                        RPE {exercise.rpeTarget}
-                                      </p>
-                                    </div>
-
-                                    {/* Internal Swap Up / Down within the Superset */}
-                                    <div className="flex flex-col gap-1">
-                                      <button
-                                        type="button"
-                                        disabled={subIndex === 0}
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleSwapInsideBlock(
-                                            block.blockKey,
-                                            subIndex,
-                                            subIndex - 1
-                                          );
-                                        }}
-                                        aria-label="Mover para cima no bloco"
-                                        className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
-                                      >
-                                        <ArrowUp className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={isLastInBlock}
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleSwapInsideBlock(
-                                            block.blockKey,
-                                            subIndex,
-                                            subIndex + 1
-                                          );
-                                        }}
-                                        aria-label="Mover para baixo no bloco"
-                                        className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
-                                      >
-                                        <ArrowDown className="h-3 w-3" />
-                                      </button>
-                                    </div>
-
-                                    {/* Detach single exercise from block */}
-                                    <button
-                                      type="button"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleDetachExercise(exercise.id);
-                                      }}
-                                      title="Soltar exercício deste bloco"
-                                      aria-label="Soltar exercício deste bloco"
-                                      className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
-                                    >
-                                      <Unlink className="h-3.5 w-3.5" />
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        void handleRemoveExercise(exercise.id);
-                                      }}
-                                      title="Remover exercício"
-                                      aria-label="Remover exercício"
-                                      className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-
-                          {/* Drop Zone Footer inside existing Superset Block */}
+                          {/* Drop Zone Footer inside existing Superset / Interval Block */}
                           <div
                             ref={(node) => {
                               if (node) {
@@ -1328,7 +1418,9 @@ export function WorkoutPrescriptionBuilder({
                       (() => {
                         const singleItem = block.items[0];
                         const exercise = singleItem.exercise;
-                        const isFocused = selectedExercise?.id === exercise.id;
+                        const isFocused =
+                          selectedBlockKey === null &&
+                          selectedExercise?.id === exercise.id;
                         const isDraggingSelf =
                           draggingLooseExerciseId === exercise.id;
                         const isMenuOpen = openMenuExerciseId === exercise.id;
@@ -1338,7 +1430,10 @@ export function WorkoutPrescriptionBuilder({
 
                         return (
                           <div
-                            onClick={() => setSelectedExerciseId(exercise.id)}
+                            onClick={() => {
+                              setSelectedBlockKey(null);
+                              setSelectedExerciseId(exercise.id);
+                            }}
                             className={cn(
                               "group relative rounded-2xl border p-3.5 transition-all",
                               isDropTarget
@@ -1473,12 +1568,17 @@ export function WorkoutPrescriptionBuilder({
                                             {otherBlocks.map((targetBlock) => {
                                               const resultingKindLabel =
                                                 getNextBlockKindLabel(
-                                                  targetBlock.items.length
+                                                  targetBlock.items.length,
+                                                  targetBlock.blockType
                                                 );
                                               const previewNames =
-                                                targetBlock.items
-                                                  .map((i) => i.exercise.name)
-                                                  .join(" + ");
+                                                targetBlock.items.length > 0
+                                                  ? targetBlock.items
+                                                      .map(
+                                                        (i) => i.exercise.name
+                                                      )
+                                                      .join(" + ")
+                                                  : "Container vazio • Pronto para receber exercícios";
 
                                               return (
                                                 <button
@@ -1576,9 +1676,335 @@ export function WorkoutPrescriptionBuilder({
         </div>
       </GlassCard>
 
-      {/* 3. Integrated "Inspetor de Variáveis" (Onyx/Gold GlassCard) */}
+      {/* 3. Inspetor de Variáveis Mutante (Context-Aware: Bloco Intervalado vs Exercício no Intervalo vs Exercício de Força) */}
       <AnimatePresence mode="wait">
-        {selectedExercise && selectedAnnotated ? (
+        {selectedIntervalBlock ? (
+          <motion.div
+            key={`interval-block-inspector-${selectedIntervalBlock.blockKey}`}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.18 }}
+          >
+            <GlassCard
+              variant="gold-accent"
+              padding="lg"
+              className="space-y-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-800/80 pb-4">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
+                    <Timer className="h-3.5 w-3.5" />
+                    Inspetor de Variáveis • Bloco #
+                    {selectedIntervalBlock.blockNumber} (
+                    {selectedIntervalBlock.kindLabel})
+                  </span>
+                  <h4 className="mt-1 text-lg font-bold text-zinc-100">
+                    Engrenagem de Tempo do Bloco Intervalado
+                  </h4>
+                  <p className="text-xs text-zinc-400">
+                    {selectedIntervalBlock.workTime}s Ação /{" "}
+                    {selectedIntervalBlock.restTime}s Pausa •{" "}
+                    {selectedIntervalBlock.rounds} Rounds • Descanso entre
+                    ciclos: {selectedIntervalBlock.cycleRestTime}s
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="rounded-xl border border-gold/40 bg-zinc-950 px-3.5 py-2 text-right shadow-gold-sm">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      Tempo Total Estimado
+                    </p>
+                    <p className="text-base font-extrabold text-gold">
+                      {formatDurationMmSs(
+                        selectedIntervalBlock.estimatedTotalSeconds
+                      )}
+                    </p>
+                  </div>
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-zinc-950 text-gold shadow-gold-sm">
+                    <SlidersHorizontal className="h-5 w-5" />
+                  </div>
+                </div>
+              </div>
+
+              {/* 4 Context-Aware Timing Inputs for Interval Block */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                {/* 1. Tempo de Ação (Work) */}
+                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                      Tempo de Ação (Work)
+                    </span>
+                    <span className="text-lg font-bold text-gold">
+                      {selectedIntervalBlock.workTime}s
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            workTime: Math.max(
+                              5,
+                              selectedIntervalBlock.workTime - 5
+                            ),
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
+                    >
+                      <Minus className="h-3 w-3 text-gold" />
+                      5s
+                    </button>
+
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      aria-label="Tempo de Ação (Work) em segundos"
+                      value={selectedIntervalBlock.workTime}
+                      onChange={(e) =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            workTime: Math.max(
+                              1,
+                              Number(e.target.value) || 1
+                            ),
+                          }
+                        )
+                      }
+                      className="h-9 w-24 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            workTime: selectedIntervalBlock.workTime + 5,
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                    >
+                      <Plus className="h-3 w-3" />
+                      5s
+                    </button>
+                  </div>
+                </div>
+
+                {/* 2. Tempo de Pausa (Rest) */}
+                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                      Tempo de Pausa (Rest)
+                    </span>
+                    <span className="text-lg font-bold text-gold">
+                      {selectedIntervalBlock.restTime}s
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            restTime: Math.max(
+                              0,
+                              selectedIntervalBlock.restTime - 5
+                            ),
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
+                    >
+                      <Minus className="h-3 w-3 text-gold" />
+                      5s
+                    </button>
+
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      aria-label="Tempo de Pausa (Rest) em segundos"
+                      value={selectedIntervalBlock.restTime}
+                      onChange={(e) =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            restTime: Math.max(
+                              0,
+                              Number(e.target.value) || 0
+                            ),
+                          }
+                        )
+                      }
+                      className="h-9 w-24 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            restTime: selectedIntervalBlock.restTime + 5,
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                    >
+                      <Plus className="h-3 w-3" />
+                      5s
+                    </button>
+                  </div>
+                </div>
+
+                {/* 3. Descanso entre Ciclos (cycleRestTime) */}
+                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                      Descanso entre Ciclos
+                    </span>
+                    <span className="text-lg font-bold text-gold">
+                      {selectedIntervalBlock.cycleRestTime}s
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            cycleRestTime: Math.max(
+                              0,
+                              selectedIntervalBlock.cycleRestTime - 10
+                            ),
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
+                    >
+                      <Minus className="h-3 w-3 text-gold" />
+                      10s
+                    </button>
+
+                    <input
+                      type="number"
+                      min={0}
+                      step={5}
+                      aria-label="Descanso entre Ciclos em segundos"
+                      value={selectedIntervalBlock.cycleRestTime}
+                      onChange={(e) =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            cycleRestTime: Math.max(
+                              0,
+                              Number(e.target.value) || 0
+                            ),
+                          }
+                        )
+                      }
+                      className="h-9 w-24 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            cycleRestTime:
+                              selectedIntervalBlock.cycleRestTime + 10,
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                    >
+                      <Plus className="h-3 w-3" />
+                      10s
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4. Número de Ciclos (Rounds) */}
+                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                      Número de Ciclos (Rounds)
+                    </span>
+                    <span className="text-lg font-bold text-gold">
+                      {selectedIntervalBlock.rounds}{" "}
+                      {selectedIntervalBlock.rounds === 1 ? "Round" : "Rounds"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            rounds: Math.max(
+                              1,
+                              selectedIntervalBlock.rounds - 1
+                            ),
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
+                    >
+                      <Minus className="h-3 w-3 text-gold" />1 Round
+                    </button>
+
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      aria-label="Número de Ciclos (Rounds)"
+                      value={selectedIntervalBlock.rounds}
+                      onChange={(e) =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            rounds: Math.max(1, Number(e.target.value) || 1),
+                          }
+                        )
+                      }
+                      className="h-9 w-24 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateIntervalBlock(
+                          selectedIntervalBlock.supersetId,
+                          {
+                            rounds: selectedIntervalBlock.rounds + 1,
+                          }
+                        )
+                      }
+                      className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                    >
+                      <Plus className="h-3 w-3" />1 Round
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </GlassCard>
+          </motion.div>
+        ) : selectedExercise && selectedAnnotated ? (
           <motion.div
             key={selectedExercise.id}
             initial={{ opacity: 0, y: 6 }}
@@ -1591,7 +2017,7 @@ export function WorkoutPrescriptionBuilder({
               padding="lg"
               className="space-y-5"
             >
-              <div className="flex items-start justify-between gap-4 border-b border-zinc-800/80 pb-4">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-800/80 pb-4">
                 <div>
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
                     <Sparkles className="h-3.5 w-3.5" />
@@ -1602,20 +2028,37 @@ export function WorkoutPrescriptionBuilder({
                     {selectedExercise.name}
                   </h4>
                   <p className="text-xs text-zinc-400">
-                    {selectedExercise.muscleGroup} •{" "}
-                    {selectedAnnotated.item.isLastInBlock
-                      ? `Define o descanso final do Bloco #${selectedAnnotated.block.blockNumber} (${selectedExercise.restSeconds}s)`
-                      : "Exercício intermediário do bloco (transição sem descanso)"}
+                    {selectedAnnotated.block.blockType === "interval"
+                      ? `Movimento do Bloco #${selectedAnnotated.block.blockNumber} (${selectedAnnotated.block.workTime}s Ação / ${selectedAnnotated.block.restTime}s Pausa • ${selectedAnnotated.block.rounds} Rounds)`
+                      : `${selectedExercise.muscleGroup} • ${
+                          selectedAnnotated.item.isLastInBlock
+                            ? `Define o descanso final do Bloco #${selectedAnnotated.block.blockNumber} (${selectedExercise.restSeconds}s)`
+                            : "Exercício intermediário do bloco (transição sem descanso)"
+                        }`}
                   </p>
                 </div>
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-zinc-950 text-gold shadow-gold-sm">
-                  <SlidersHorizontal className="h-5 w-5" />
+
+                <div className="flex items-center gap-2.5">
+                  {selectedAnnotated.block.blockType === "interval" ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedBlockKey(selectedAnnotated.block.blockKey)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-gold/40 bg-zinc-950 px-3 py-2 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
+                    >
+                      <Timer className="h-3.5 w-3.5" />
+                      <span>Editar Tempos do Bloco</span>
+                    </button>
+                  ) : null}
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-zinc-950 text-gold shadow-gold-sm">
+                    <SlidersHorizontal className="h-5 w-5" />
+                  </div>
                 </div>
               </div>
 
-              {/* Load (kg) & Sets Adjustment Row */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                {/* Load (kg) Control */}
+              {selectedAnnotated.block.blockType === "interval" ? (
+                /* EXERCÍCIO DENTRO DO BLOCO INTERVALADO: Apenas Carga Prescrita (kg) e Mídia */
                 <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -1662,7 +2105,7 @@ export function WorkoutPrescriptionBuilder({
                           loadKg: Math.max(0, Number(e.target.value) || 0),
                         })
                       }
-                      className="h-9 w-20 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                      className="h-9 w-24 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
                     />
 
                     <button
@@ -1690,136 +2133,224 @@ export function WorkoutPrescriptionBuilder({
                     </button>
                   </div>
                 </div>
+              ) : (
+                /* EXERCÍCIO DE FORÇA PADRÃO: Carga, Volume de Séries, Faixa de Repetições e Descanso */
+                <>
+                  {/* Load (kg) & Sets Adjustment Row */}
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    {/* Load (kg) Control */}
+                    <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                          Carga Prescrita (kg)
+                        </span>
+                        <span className="text-lg font-bold text-gold">
+                          {selectedExercise.loadKg} kg
+                        </span>
+                      </div>
 
-                {/* Sets Control */}
-                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                      Volume de Séries
-                    </span>
-                    <span className="text-lg font-bold text-zinc-100">
-                      {selectedExercise.sets} séries
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3">
-                    <GoldButton
-                      type="button"
-                      variant="secondary"
-                      onClick={() =>
-                        handleUpdateSelectedExercise({
-                          sets: Math.max(1, selectedExercise.sets - 1),
-                        })
-                      }
-                      icon={<Minus className="h-3.5 w-3.5" />}
-                      className="flex-1"
-                    >
-                      1 Série
-                    </GoldButton>
-
-                    <div className="flex h-10 w-14 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-base font-bold text-gold">
-                      {selectedExercise.sets}
-                    </div>
-
-                    <GoldButton
-                      type="button"
-                      variant="primary"
-                      onClick={() =>
-                        handleUpdateSelectedExercise({
-                          sets: Math.min(12, selectedExercise.sets + 1),
-                        })
-                      }
-                      icon={<Plus className="h-3.5 w-3.5" />}
-                      className="flex-1"
-                    >
-                      1 Série
-                    </GoldButton>
-                  </div>
-                </div>
-              </div>
-
-              {/* Reps & Rest Presets Row */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                {/* Reps Range Selector */}
-                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                      Faixa de Repetições
-                    </span>
-                    <input
-                      type="text"
-                      aria-label="Faixa de repetições"
-                      value={selectedExercise.reps}
-                      onChange={(e) =>
-                        handleUpdateSelectedExercise({ reps: e.target.value })
-                      }
-                      className="h-7 w-20 rounded-lg border border-gold/40 bg-zinc-900 px-2 text-center text-xs font-bold text-gold focus:border-gold focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {REPS_PRESETS.map((preset) => {
-                      const active = selectedExercise.reps === preset;
-                      return (
+                      <div className="flex items-center gap-2">
                         <button
-                          key={preset}
-                          type="button"
-                          onClick={() =>
-                            handleUpdateSelectedExercise({ reps: preset })
-                          }
-                          className={cn(
-                            "h-8 rounded-lg border text-xs font-semibold transition-all",
-                            active
-                              ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
-                              : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/40 hover:text-zinc-200"
-                          )}
-                        >
-                          {preset}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Rest Interval Control */}
-                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                      {selectedAnnotated.item.isLastInBlock
-                        ? "Descanso Final do Bloco"
-                        : "Descanso de Referência"}
-                    </span>
-                    <span className="text-xs font-bold text-gold">
-                      {selectedExercise.restSeconds} segundos
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {REST_PRESETS.map((seconds) => {
-                      const active = selectedExercise.restSeconds === seconds;
-                      return (
-                        <button
-                          key={seconds}
                           type="button"
                           onClick={() =>
                             handleUpdateSelectedExercise({
-                              restSeconds: seconds,
+                              loadKg: Math.max(0, selectedExercise.loadKg - 5),
                             })
                           }
-                          className={cn(
-                            "h-8 rounded-lg border text-xs font-semibold transition-all",
-                            active
-                              ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
-                              : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/40 hover:text-zinc-200"
-                          )}
+                          className="flex h-9 flex-1 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
                         >
-                          {seconds}s
+                          -5
                         </button>
-                      );
-                    })}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSelectedExercise({
+                              loadKg: Math.max(
+                                0,
+                                selectedExercise.loadKg - 2.5
+                              ),
+                            })
+                          }
+                          className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold active:scale-95"
+                        >
+                          <Minus className="h-3 w-3 text-gold" />
+                          2.5
+                        </button>
+
+                        <input
+                          type="number"
+                          min={0}
+                          step={0.5}
+                          aria-label="Carga em quilogramas"
+                          value={selectedExercise.loadKg}
+                          onChange={(e) =>
+                            handleUpdateSelectedExercise({
+                              loadKg: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="h-9 w-20 rounded-xl border border-gold/40 bg-zinc-950 text-center text-sm font-bold text-gold focus:border-gold focus:outline-none"
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSelectedExercise({
+                              loadKg: selectedExercise.loadKg + 2.5,
+                            })
+                          }
+                          className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                        >
+                          <Plus className="h-3 w-3" />
+                          2.5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSelectedExercise({
+                              loadKg: selectedExercise.loadKg + 5,
+                            })
+                          }
+                          className="flex h-9 flex-1 items-center justify-center rounded-xl border border-gold/40 bg-gold/15 text-xs font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950 active:scale-95"
+                        >
+                          +5
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sets Control */}
+                    <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                          Volume de Séries
+                        </span>
+                        <span className="text-lg font-bold text-zinc-100">
+                          {selectedExercise.sets} séries
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <GoldButton
+                          type="button"
+                          variant="secondary"
+                          onClick={() =>
+                            handleUpdateSelectedExercise({
+                              sets: Math.max(1, selectedExercise.sets - 1),
+                            })
+                          }
+                          icon={<Minus className="h-3.5 w-3.5" />}
+                          className="flex-1"
+                        >
+                          1 Série
+                        </GoldButton>
+
+                        <div className="flex h-10 w-14 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-base font-bold text-gold">
+                          {selectedExercise.sets}
+                        </div>
+
+                        <GoldButton
+                          type="button"
+                          variant="primary"
+                          onClick={() =>
+                            handleUpdateSelectedExercise({
+                              sets: Math.min(12, selectedExercise.sets + 1),
+                            })
+                          }
+                          icon={<Plus className="h-3.5 w-3.5" />}
+                          className="flex-1"
+                        >
+                          1 Série
+                        </GoldButton>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+
+                  {/* Reps & Rest Presets Row */}
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    {/* Reps Range Selector */}
+                    <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                          Faixa de Repetições
+                        </span>
+                        <input
+                          type="text"
+                          aria-label="Faixa de repetições"
+                          value={selectedExercise.reps}
+                          onChange={(e) =>
+                            handleUpdateSelectedExercise({
+                              reps: e.target.value,
+                            })
+                          }
+                          className="h-7 w-20 rounded-lg border border-gold/40 bg-zinc-900 px-2 text-center text-xs font-bold text-gold focus:border-gold focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {REPS_PRESETS.map((preset) => {
+                          const active = selectedExercise.reps === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                handleUpdateSelectedExercise({ reps: preset })
+                              }
+                              className={cn(
+                                "h-8 rounded-lg border text-xs font-semibold transition-all",
+                                active
+                                  ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
+                                  : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/40 hover:text-zinc-200"
+                              )}
+                            >
+                              {preset}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Rest Interval Control */}
+                    <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/85 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                          {selectedAnnotated.item.isLastInBlock
+                            ? "Descanso Final do Bloco"
+                            : "Descanso de Referência"}
+                        </span>
+                        <span className="text-xs font-bold text-gold">
+                          {selectedExercise.restSeconds} segundos
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {REST_PRESETS.map((seconds) => {
+                          const active =
+                            selectedExercise.restSeconds === seconds;
+                          return (
+                            <button
+                              key={seconds}
+                              type="button"
+                              onClick={() =>
+                                handleUpdateSelectedExercise({
+                                  restSeconds: seconds,
+                                })
+                              }
+                              className={cn(
+                                "h-8 rounded-lg border text-xs font-semibold transition-all",
+                                active
+                                  ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
+                                  : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/40 hover:text-zinc-200"
+                              )}
+                            >
+                              {seconds}s
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
 
               {/* Execution Media Module (YouTube Data API v3 + Offline-First Static Image) */}
               <ExecutionMediaInspector
