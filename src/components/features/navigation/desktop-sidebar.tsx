@@ -2,14 +2,26 @@
 
 import { useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { motion } from "framer-motion";
-import { LogOut, ShieldCheck, Sparkles, Wifi } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  CheckCircle2,
+  ChevronRight,
+  LogOut,
+  Mail,
+  ShieldCheck,
+  Sparkles,
+  Users,
+  Wifi,
+} from "lucide-react";
 import { LPS_NAV_ITEMS } from "@/config/navigation";
 import {
+  ATHLETE_SELECTED_EVENT,
   ATHLETES_UPDATED_EVENT,
   fetchAthletesFromSupabase,
+  notifyAthleteSelected,
 } from "@/lib/supabase/athletes";
 import { createClient } from "@/lib/supabase/client";
+import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
 function extractTrainerDisplay(
@@ -51,7 +63,11 @@ export function DesktopSidebar() {
     initials: "LP",
     subtitle: "Sessão Ativa",
   });
+  const [athletesList, setAthletesList] = useState<AthleteRecord[]>([]);
   const [athletesCount, setAthletesCount] = useState<number>(0);
+  const [selectedAthleteId, setSelectedAthleteId] = useState<string>("");
+  const [isStudentsFlyoutOpen, setIsStudentsFlyoutOpen] =
+    useState<boolean>(false);
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
 
   useEffect(() => {
@@ -77,8 +93,12 @@ export function DesktopSidebar() {
 
       const records = await fetchAthletesFromSupabase();
       if (isMounted) {
+        setAthletesList(records);
         const activeOnly = records.filter((item) => item.status === "ativo");
         setAthletesCount(activeOnly.length);
+        if (activeOnly[0]) {
+          setSelectedAthleteId((prev) => prev || activeOnly[0].id);
+        }
       }
     }
 
@@ -89,9 +109,21 @@ export function DesktopSidebar() {
       if (typeof customEvent.detail?.count === "number") {
         setAthletesCount(customEvent.detail.count);
       }
+      void fetchAthletesFromSupabase().then((records) => {
+        if (!isMounted) return;
+        setAthletesList(records);
+      });
+    }
+
+    function handleAthleteSelected(event: Event) {
+      const customEvent = event as CustomEvent<{ athleteId: string }>;
+      if (customEvent.detail?.athleteId) {
+        setSelectedAthleteId(customEvent.detail.athleteId);
+      }
     }
 
     window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+    window.addEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
 
     const {
       data: { subscription },
@@ -110,6 +142,7 @@ export function DesktopSidebar() {
     return () => {
       isMounted = false;
       window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+      window.removeEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
       subscription.unsubscribe();
     };
   }, []);
@@ -137,6 +170,8 @@ export function DesktopSidebar() {
     router.push("/auth");
     router.refresh();
   }
+
+  const activeAthletes = athletesList.filter((item) => item.status === "ativo");
 
   return (
     <aside
@@ -173,61 +208,174 @@ export function DesktopSidebar() {
 
         {LPS_NAV_ITEMS.map((item) => {
           const Icon = item.icon;
+          const isStudentsItem = item.id === "students";
           const isActive =
             item.id === "gym-floor"
               ? pathname?.startsWith("/factory-floor")
               : activeId === item.id && !pathname?.startsWith("/factory-floor");
-          const dynamicBadge =
-            item.id === "students" ? String(athletesCount) : item.badge;
+          const dynamicBadge = isStudentsItem
+            ? String(athletesCount)
+            : item.badge;
 
           return (
-            <button
+            <div
               key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveId(item.id);
-                router.push(item.href);
+              className="relative"
+              onMouseEnter={() => {
+                if (isStudentsItem) {
+                  setIsStudentsFlyoutOpen(true);
+                }
               }}
-              className={cn(
-                "group relative flex w-full items-center justify-between rounded-xl px-3.5 py-3 text-sm font-medium transition-colors",
-                isActive
-                  ? "text-zinc-950"
-                  : "text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100"
-              )}
+              onMouseLeave={() => {
+                if (isStudentsItem) {
+                  setIsStudentsFlyoutOpen(false);
+                }
+              }}
             >
-              {isActive ? (
-                <motion.span
-                  layoutId="lps-sidebar-active-pill"
-                  className="absolute inset-0 rounded-xl bg-gold shadow-gold-sm"
-                  transition={{ type: "spring", stiffness: 380, damping: 32 }}
-                />
-              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  if (isStudentsItem) {
+                    setIsStudentsFlyoutOpen((prev) => !prev);
+                    return;
+                  }
+                  setActiveId(item.id);
+                  router.push(item.href);
+                }}
+                className={cn(
+                  "group relative flex w-full items-center justify-between rounded-xl px-3.5 py-3 text-sm font-medium transition-colors",
+                  isActive
+                    ? "text-zinc-950"
+                    : "text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100"
+                )}
+              >
+                {isActive ? (
+                  <motion.span
+                    layoutId="lps-sidebar-active-pill"
+                    className="absolute inset-0 rounded-xl bg-gold shadow-gold-sm"
+                    transition={{ type: "spring", stiffness: 380, damping: 32 }}
+                  />
+                ) : null}
 
-              <span className="relative z-10 flex items-center gap-3">
-                <Icon
-                  className={cn(
-                    "h-4 w-4 transition-transform group-hover:scale-105",
-                    isActive
-                      ? "text-zinc-950 stroke-[2.25]"
-                      : "text-zinc-400 group-hover:text-gold"
-                  )}
-                />
-                <span>{item.label}</span>
-              </span>
-
-              {dynamicBadge ? (
-                <span
-                  className={cn(
-                    "relative z-10 rounded-full px-2 py-0.5 text-[11px] font-semibold",
-                    isActive
-                      ? "bg-zinc-950/20 text-zinc-950"
-                      : "border border-zinc-800 bg-zinc-900 text-gold"
-                  )}
-                >
-                  {dynamicBadge}
+                <span className="relative z-10 flex items-center gap-3">
+                  <Icon
+                    className={cn(
+                      "h-4 w-4 transition-transform group-hover:scale-105",
+                      isActive
+                        ? "text-zinc-950 stroke-[2.25]"
+                        : "text-zinc-400 group-hover:text-gold"
+                    )}
+                  />
+                  <span>{item.label}</span>
                 </span>
+
+                <span className="relative z-10 flex items-center gap-1.5">
+                  {dynamicBadge ? (
+                    <span
+                      className={cn(
+                        "rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                        isActive
+                          ? "bg-zinc-950/20 text-zinc-950"
+                          : "border border-zinc-800 bg-zinc-900 text-gold"
+                      )}
+                    >
+                      {dynamicBadge}
+                    </span>
+                  ) : null}
+                  {isStudentsItem ? (
+                    <ChevronRight
+                      className={cn(
+                        "h-3.5 w-3.5 transition-transform",
+                        isStudentsFlyoutOpen && "translate-x-0.5 text-gold"
+                      )}
+                    />
+                  ) : null}
+                </span>
+              </button>
+
+              {/* FLYOUT HOVER/CLICK MENU ANCHORED ON SIDEBAR "Gestão de Alunos" */}
+              {isStudentsItem ? (
+                <AnimatePresence>
+                  {isStudentsFlyoutOpen ? (
+                    <motion.div
+                      initial={{ opacity: 0, x: -8, scale: 0.98 }}
+                      animate={{ opacity: 1, x: 0, scale: 1 }}
+                      exit={{ opacity: 0, x: -8, scale: 0.98 }}
+                      transition={{ duration: 0.16 }}
+                      className=" absolute left-full top-0 z-50 pl-2"
+                    >
+                      <div className="w-80 rounded-2xl border border-gold/45 bg-zinc-950/95 p-3.5 shadow-2xl backdrop-blur-2xl">
+                        <div className="flex items-center justify-between border-b border-zinc-800/80 pb-2.5">
+                          <div className="flex items-center gap-2">
+                            <Users className="h-4 w-4 text-gold" />
+                            <span className="text-xs font-bold uppercase tracking-wider text-gold">
+                              Atletas Ativos ({activeAthletes.length})
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-medium text-zinc-400">
+                            Clique para carregar
+                          </span>
+                        </div>
+
+                        {activeAthletes.length === 0 ? (
+                          <p className="py-5 text-center text-xs text-zinc-400">
+                            Nenhum atleta ativo cadastrado.
+                          </p>
+                        ) : (
+                          <div className="mt-2.5 max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                            {activeAthletes.map((athlete) => {
+                              const isCurrent =
+                                selectedAthleteId === athlete.id;
+                              return (
+                                <button
+                                  key={athlete.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedAthleteId(athlete.id);
+                                    notifyAthleteSelected(athlete.id);
+                                    setIsStudentsFlyoutOpen(false);
+                                    if (pathname !== "/") {
+                                      router.push("/");
+                                    }
+                                  }}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2.5 rounded-xl border p-2.5 text-left transition-all",
+                                    isCurrent
+                                      ? "border-gold bg-gold/15 shadow-gold-sm"
+                                      : "border-zinc-800/80 bg-zinc-900/70 hover:border-gold/40 hover:bg-zinc-900"
+                                  )}
+                                >
+                                  <div className="flex min-w-0 items-center gap-2.5">
+                                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-gold/40 bg-gold/10 text-[11px] font-bold text-gold">
+                                      {athlete.name.slice(0, 2).toUpperCase()}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="truncate text-xs font-bold text-zinc-100">
+                                        {athlete.name}
+                                      </p>
+                                      <p className="flex items-center gap-1 truncate text-[10px] text-zinc-400">
+                                        <Mail className="h-2.5 w-2.5 shrink-0 text-zinc-500" />
+                                        <span className="truncate">
+                                          {athlete.email}
+                                        </span>
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  {isCurrent ? (
+                                    <CheckCircle2 className="h-4 w-4 shrink-0 text-gold" />
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  ) : null}
+                </AnimatePresence>
               ) : null}
-            </button>
+            </div>
           );
         })}
       </nav>

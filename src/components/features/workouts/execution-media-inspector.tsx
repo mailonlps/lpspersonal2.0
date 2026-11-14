@@ -768,7 +768,7 @@ export function ExecutionMediaInspector({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                     {videoResults.map((video) => {
                       const isSelected = exercise.videoId === video.videoId;
                       const isPreviewing = previewVideoId === video.videoId;
@@ -1068,8 +1068,8 @@ export function ExecutionMediaInspector({
                 />
               </div>
             ) : webImageResults.length > 0 ? (
-              <div className="max-h-[300px] overflow-y-auto rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2.5 pr-1.5">
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="max-h-[340px] overflow-y-auto rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2.5 pr-1.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                   {webImageResults.map((imgItem) => (
                     <div
                       key={imgItem.id}

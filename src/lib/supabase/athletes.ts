@@ -3,6 +3,7 @@ import { createClient } from "@/lib/supabase/client";
 import type { AthleteRecord, AthleteStatus } from "@/types/lps";
 
 export const ATHLETES_UPDATED_EVENT = "lps:athletes-updated";
+export const ATHLETE_SELECTED_EVENT = "lps:athlete-selected";
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
 
 export function notifyAthletesUpdated(activeCount: number) {
@@ -10,6 +11,15 @@ export function notifyAthletesUpdated(activeCount: number) {
   window.dispatchEvent(
     new CustomEvent<{ count: number }>(ATHLETES_UPDATED_EVENT, {
       detail: { count: activeCount },
+    })
+  );
+}
+
+export function notifyAthleteSelected(athleteId: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<{ athleteId: string }>(ATHLETE_SELECTED_EVENT, {
+      detail: { athleteId },
     })
   );
 }
