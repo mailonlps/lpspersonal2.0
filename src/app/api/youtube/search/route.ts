@@ -1,10 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { extractYouTubeVideoId } from "@/lib/media-catalog";
 import type { YouTubeSearchVideoItem } from "@/types/lps";
 
 export const dynamic = "force-dynamic";
 
-const MAX_RESULTS = 15;
+const MAX_RESULTS = 10;
 
 interface YouTubeApiSearchItem {
   id?: {
@@ -29,6 +28,7 @@ export async function GET(request: NextRequest) {
       {
         error: "A variável de ambiente YOUTUBE_API_KEY não está configurada.",
         items: [],
+        nextPageToken: null,
       },
       { status: 500 }
     );
@@ -36,18 +36,15 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const q = (searchParams.get("q") ?? "").trim();
+  const pageToken = (searchParams.get("pageToken") ?? "").trim();
 
   if (!q) {
     return NextResponse.json({
       source: "empty_query",
       items: [],
+      nextPageToken: null,
     });
   }
-
-  const directVideoId = extractYouTubeVideoId(q);
-  const finalQuery = directVideoId
-    ? directVideoId
-    : q + " execução exercício português";
 
   try {
     const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
@@ -55,8 +52,12 @@ export async function GET(request: NextRequest) {
     searchUrl.searchParams.set("type", "video");
     searchUrl.searchParams.set("videoEmbeddable", "true");
     searchUrl.searchParams.set("maxResults", String(MAX_RESULTS));
-    searchUrl.searchParams.set("q", finalQuery);
+    searchUrl.searchParams.set("q", q);
     searchUrl.searchParams.set("key", apiKey);
+
+    if (pageToken.length > 0) {
+      searchUrl.searchParams.set("pageToken", pageToken);
+    }
 
     const response = await fetch(searchUrl.toString(), {
       method: "GET",
@@ -77,12 +78,14 @@ export async function GET(request: NextRequest) {
         {
           error: `Falha na YouTube Data API v3 (HTTP ${response.status}).`,
           items: [],
+          nextPageToken: null,
         },
         { status: response.status }
       );
     }
 
     const payload = (await response.json()) as {
+      nextPageToken?: string;
       items?: YouTubeApiSearchItem[];
     };
 
@@ -99,10 +102,10 @@ export async function GET(request: NextRequest) {
 
         return {
           videoId,
-          title: item.snippet?.title ?? `Execução (${videoId})`,
-          channelTitle: item.snippet?.channelTitle ?? "YouTube Brasil",
+          title: item.snippet?.title ?? `Vídeo (${videoId})`,
+          channelTitle: item.snippet?.channelTitle ?? "YouTube",
           thumbnailUrl: thumb,
-          durationHint: "Execução PT-BR",
+          durationHint: "YouTube",
         };
       })
       .filter((v): v is YouTubeSearchVideoItem => v !== null)
@@ -110,8 +113,9 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       source: "youtube_api_v3",
-      query: finalQuery,
+      query: q,
       items: mapped,
+      nextPageToken: payload.nextPageToken ?? null,
     });
   } catch (err) {
     console.error(
@@ -122,6 +126,7 @@ export async function GET(request: NextRequest) {
       {
         error: "Erro interno ao consultar a YouTube Data API v3.",
         items: [],
+        nextPageToken: null,
       },
       { status: 500 }
     );

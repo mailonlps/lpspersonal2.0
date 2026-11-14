@@ -12,6 +12,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   CloudUpload,
   Database,
   Eye,
@@ -59,8 +60,13 @@ export function ExecutionMediaInspector({
   // YouTube Search & Manual URL State
   const [manualYoutubeUrl, setManualYoutubeUrl] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>(exercise.name);
+  const [activeSearchQuery, setActiveSearchQuery] = useState<string>(
+    exercise.name
+  );
   const [results, setResults] = useState<YouTubeSearchVideoItem[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
   const [apiSource, setApiSource] = useState<string>("youtube_api_v3");
   const [previewVideoId, setPreviewVideoId] = useState<string | null>(
     exercise.videoId ?? null
@@ -92,11 +98,14 @@ export function ExecutionMediaInspector({
     const clean = queryText.trim();
     if (!clean) {
       setResults([]);
+      setNextPageToken(null);
       return;
     }
 
     setIsSearching(true);
     setResults([]);
+    setNextPageToken(null);
+    setActiveSearchQuery(clean);
     try {
       const response = await fetch(
         `/api/youtube/search?q=${encodeURIComponent(clean)}`,
@@ -106,11 +115,14 @@ export function ExecutionMediaInspector({
         const data = (await response.json()) as {
           source?: string;
           items?: YouTubeSearchVideoItem[];
+          nextPageToken?: string | null;
         };
         setResults(data.items ?? []);
+        setNextPageToken(data.nextPageToken ?? null);
         setApiSource(data.source ?? "youtube_api_v3");
       } else {
         setResults([]);
+        setNextPageToken(null);
       }
     } catch (err) {
       console.error(
@@ -118,10 +130,51 @@ export function ExecutionMediaInspector({
         err
       );
       setResults([]);
+      setNextPageToken(null);
     } finally {
       setIsSearching(false);
     }
   }, []);
+
+  const handleLoadMoreYouTubeVideos = useCallback(async () => {
+    const queryToUse = (activeSearchQuery || searchQuery).trim();
+    if (!queryToUse || !nextPageToken || isLoadingMore) {
+      return;
+    }
+
+    setIsLoadingMore(true);
+    try {
+      const response = await fetch(
+        `/api/youtube/search?q=${encodeURIComponent(
+          queryToUse
+        )}&pageToken=${encodeURIComponent(nextPageToken)}`,
+        { cache: "no-store" }
+      );
+      if (response.ok) {
+        const data = (await response.json()) as {
+          source?: string;
+          items?: YouTubeSearchVideoItem[];
+          nextPageToken?: string | null;
+        };
+        const incoming = data.items ?? [];
+        setResults((prev) => {
+          const existingIds = new Set(prev.map((item) => item.videoId));
+          const uniqueIncoming = incoming.filter(
+            (item) => !existingIds.has(item.videoId)
+          );
+          return [...prev, ...uniqueIncoming];
+        });
+        setNextPageToken(data.nextPageToken ?? null);
+      }
+    } catch (err) {
+      console.error(
+        "[LPS Media Inspector] Erro ao carregar mais vídeos do YouTube:",
+        err
+      );
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [activeSearchQuery, searchQuery, nextPageToken, isLoadingMore]);
 
   const executeWebImageSearch = useCallback(async (queryText: string) => {
     const clean = queryText.trim();
@@ -414,7 +467,7 @@ export function ExecutionMediaInspector({
                   void executeYouTubeSearch(searchQuery);
                 }
               }}
-              placeholder="Ou pesquisar exercício no YouTube (busca automática em português)..."
+              placeholder="Ou pesquisar vídeo no YouTube..."
               aria-label="Pesquisar vídeo de execução no YouTube"
               className="h-9 w-full rounded-xl border border-zinc-800 bg-zinc-900/90 pl-9 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-gold focus:outline-none"
             />
@@ -618,6 +671,22 @@ export function ExecutionMediaInspector({
                 })}
               </div>
             </div>
+
+            {nextPageToken ? (
+              <div className="flex justify-center pt-1">
+                <GoldButton
+                  type="button"
+                  variant="secondary"
+                  isLoading={isLoadingMore}
+                  loadingLabel="A carregar mais vídeos"
+                  icon={<ChevronDown className="h-3.5 w-3.5" />}
+                  onClick={() => void handleLoadMoreYouTubeVideos()}
+                  className="h-9 w-full sm:w-auto px-5 text-xs"
+                >
+                  Carregar Mais
+                </GoldButton>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>
