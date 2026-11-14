@@ -147,6 +147,14 @@ function mapExerciseRow(
   const rawSuperset = row.superset_id ?? row.supersetId;
   const rawVideoId = row.video_id ?? row.videoId;
   const rawImageUrl = row.image_url ?? row.imageUrl;
+  const rawBlockType = row.block_type ?? row.blockType;
+  const rawWorkTime = row.work_time ?? row.workTime;
+  const rawRestTime = row.rest_time ?? row.restTime;
+  const rawRounds = row.rounds;
+
+  const isInterval =
+    rawBlockType === "interval" ||
+    (typeof rawSuperset === "string" && rawSuperset.startsWith("interval-"));
 
   return {
     id: String(row.id ?? `ex-${index + 1}`),
@@ -154,18 +162,41 @@ function mapExerciseRow(
     athleteId: row.athlete_id ? String(row.athlete_id) : undefined,
     order: Number(row.order_index ?? row.order ?? index),
     name: String(row.name ?? "Exercício Base"),
-    muscleGroup: String(row.muscle_group ?? "Cadeia Principal"),
+    muscleGroup: String(
+      row.muscle_group ?? row.muscleGroup ?? "Cadeia Principal"
+    ),
     sets: Number(row.sets ?? 4),
     reps: String(row.reps ?? "8-10"),
-    loadKg: Number(row.load_kg ?? row.load ?? 40),
-    restSeconds: Number(row.rest_seconds ?? 90),
+    loadKg: Number(row.load_kg ?? row.loadKg ?? row.load ?? 40),
+    restSeconds: Number(row.rest_seconds ?? row.restSeconds ?? 90),
     cadence: String(row.cadence ?? "3010"),
-    rpeTarget: Number(row.rpe_target ?? 8),
-    completedInGym: Boolean(row.completed_in_gym ?? row.completed ?? false),
+    rpeTarget: Number(row.rpe_target ?? row.rpeTarget ?? 8),
+    completedInGym: Boolean(
+      row.completed_in_gym ?? row.completedInGym ?? row.completed ?? false
+    ),
     supersetId:
       typeof rawSuperset === "string" && rawSuperset.trim().length > 0
         ? rawSuperset.trim()
         : null,
+    blockType: isInterval ? "interval" : "strength",
+    workTime:
+      rawWorkTime !== undefined && rawWorkTime !== null
+        ? Number(rawWorkTime)
+        : isInterval
+          ? 20
+          : undefined,
+    restTime:
+      rawRestTime !== undefined && rawRestTime !== null
+        ? Number(rawRestTime)
+        : isInterval
+          ? 10
+          : undefined,
+    rounds:
+      rawRounds !== undefined && rawRounds !== null
+        ? Number(rawRounds)
+        : isInterval
+          ? 8
+          : undefined,
     videoId:
       typeof rawVideoId === "string" && rawVideoId.trim().length > 0
         ? rawVideoId.trim()

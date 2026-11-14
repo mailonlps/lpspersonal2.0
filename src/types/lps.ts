@@ -30,6 +30,8 @@ export interface WorkoutRecord {
   created_at: string;
 }
 
+export type WorkoutBlockType = "strength" | "interval";
+
 export interface ExercisePrescription {
   id: string;
   workoutId?: string;
@@ -45,6 +47,10 @@ export interface ExercisePrescription {
   rpeTarget: number;
   completedInGym?: boolean;
   supersetId?: string | null;
+  blockType?: WorkoutBlockType;
+  workTime?: number;
+  restTime?: number;
+  rounds?: number;
   videoId?: string | null;
   imageUrl?: string | null;
 }
