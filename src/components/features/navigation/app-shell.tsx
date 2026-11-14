@@ -1,9 +1,26 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { usePathname } from "next/navigation";
 import { DesktopSidebar } from "@/components/features/navigation/desktop-sidebar";
 import { MobileBottomBar } from "@/components/features/navigation/mobile-bottom-bar";
+import {
+  ATHLETE_SELECTED_EVENT,
+  ATHLETES_UPDATED_EVENT,
+  fetchAthletesFromSupabase,
+  notifyAthleteSelected,
+} from "@/lib/supabase/athletes";
+import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
 export type SidebarMode = "expanded" | "collapsed" | "hidden";
@@ -12,17 +29,117 @@ export type VisibleSidebarMode = "expanded" | "collapsed";
 const SIDEBAR_MODE_STORAGE_KEY = "lps_sidebar_mode";
 const SIDEBAR_LAST_VISIBLE_STORAGE_KEY = "lps_sidebar_last_visible";
 
-interface AppShellProps {
-  children: ReactNode;
+interface AthleteSelectionContextValue {
+  athletes: AthleteRecord[];
+  setAthletes: Dispatch<SetStateAction<AthleteRecord[]>>;
+  selectedAthleteId: string;
+  selectedAthlete: AthleteRecord | null;
+  selectAthlete: (athleteId: string, athleteRecord?: AthleteRecord) => void;
+  refreshAthletes: () => Promise<void>;
 }
 
-export function AppShell({ children }: AppShellProps) {
+const AthleteSelectionContext =
+  createContext<AthleteSelectionContextValue | null>(null);
+
+export function useAthleteSelection(): AthleteSelectionContextValue | null {
+  return useContext(AthleteSelectionContext);
+}
+
+interface AppShellProps {
+  children: ReactNode;
+  initialAthletes?: AthleteRecord[];
+}
+
+export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   const pathname = usePathname();
   const isFullScreenRoute = pathname?.startsWith("/auth");
 
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("expanded");
   const [lastVisibleMode, setLastVisibleMode] =
     useState<VisibleSidebarMode>("expanded");
+
+  const [athletes, setAthletes] = useState<AthleteRecord[]>(initialAthletes);
+  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(
+    initialAthletes.find((item) => item.status === "ativo")?.id ?? ""
+  );
+
+  const refreshAthletes = useCallback(async () => {
+    const remoteAthletes = await fetchAthletesFromSupabase();
+    if (remoteAthletes.length > 0) {
+      setAthletes(remoteAthletes);
+      const firstActive = remoteAthletes.find(
+        (item) => item.status === "ativo"
+      );
+      if (firstActive) {
+        setSelectedAthleteId((prev) =>
+          remoteAthletes.some((a) => a.id === prev && a.status === "ativo")
+            ? prev
+            : firstActive.id
+        );
+      }
+    }
+  }, []);
+
+  const selectAthlete = useCallback(
+    (athleteId: string, athleteRecord?: AthleteRecord) => {
+      setSelectedAthleteId(athleteId);
+      if (athleteRecord) {
+        setAthletes((prev) =>
+          prev.some((a) => a.id === athleteRecord.id)
+            ? prev
+            : [athleteRecord, ...prev]
+        );
+      }
+      notifyAthleteSelected(athleteId, athleteRecord);
+    },
+    []
+  );
+
+  // Sync SSR initialAthletes if updated on server navigation
+  useEffect(() => {
+    if (initialAthletes.length > 0) {
+      setAthletes((prev) => (prev.length === 0 ? initialAthletes : prev));
+      const firstActive = initialAthletes.find(
+        (item) => item.status === "ativo"
+      );
+      if (firstActive) {
+        setSelectedAthleteId((prev) => prev || firstActive.id);
+      }
+    }
+  }, [initialAthletes]);
+
+  // Hydrate active athletes from Supabase on mount and listen to global events
+  useEffect(() => {
+    void refreshAthletes();
+
+    function handleAthleteSelected(event: Event) {
+      const customEvent = event as CustomEvent<{
+        athleteId: string;
+        athlete?: AthleteRecord;
+      }>;
+      if (customEvent.detail?.athleteId) {
+        setSelectedAthleteId(customEvent.detail.athleteId);
+      }
+      if (customEvent.detail?.athlete) {
+        const incoming = customEvent.detail.athlete;
+        setAthletes((prev) =>
+          prev.some((a) => a.id === incoming.id) ? prev : [incoming, ...prev]
+        );
+      }
+    }
+
+    function handleAthletesUpdated() {
+      void refreshAthletes();
+    }
+
+    window.addEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
+    window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+
+    return () => {
+      window.removeEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
+      window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+    };
+  }, [refreshAthletes]);
 
   // Hydrate saved layout preference on client mount
   useEffect(() => {
@@ -83,41 +200,71 @@ export function AppShell({ children }: AppShellProps) {
     persistSidebarState(lastVisibleMode, lastVisibleMode);
   }
 
+  const activeAthletes = useMemo(
+    () => athletes.filter((item) => item.status === "ativo"),
+    [athletes]
+  );
+
+  const selectedAthlete = useMemo(
+    () =>
+      athletes.find((item) => item.id === selectedAthleteId) ??
+      activeAthletes[0] ??
+      null,
+    [athletes, activeAthletes, selectedAthleteId]
+  );
+
+  const contextValue = useMemo<AthleteSelectionContextValue>(
+    () => ({
+      athletes,
+      setAthletes,
+      selectedAthleteId: selectedAthlete?.id ?? selectedAthleteId,
+      selectedAthlete,
+      selectAthlete,
+      refreshAthletes,
+    }),
+    [athletes, selectedAthlete, selectedAthleteId, selectAthlete, refreshAthletes]
+  );
+
   if (isFullScreenRoute) {
     return (
-      <main className="min-h-screen w-full overflow-x-hidden bg-zinc-950">
-        {children}
-      </main>
+      <AthleteSelectionContext.Provider value={contextValue}>
+        <main className="min-h-screen w-full overflow-x-hidden bg-zinc-950">
+          {children}
+        </main>
+      </AthleteSelectionContext.Provider>
     );
   }
 
   return (
-    <div className="relative flex min-h-screen w-full max-w-full flex-col overflow-x-hidden lg:flex-row">
-      {/* Desktop Navigation: 3-State Sidebar ("Expandido", "Colapsado", "Oculto / Modo Zen") */}
-      <DesktopSidebar
-        sidebarMode={sidebarMode}
-        lastVisibleMode={lastVisibleMode}
-        onToggleExpandCollapse={handleToggleExpandCollapse}
-        onHideSidebar={handleHideSidebar}
-        onRestoreSidebar={handleRestoreSidebar}
-      />
+    <AthleteSelectionContext.Provider value={contextValue}>
+      <div className="relative flex min-h-screen w-full max-w-full flex-col overflow-x-hidden lg:flex-row">
+        {/* Desktop Navigation: 3-State Sidebar ("Expandido", "Colapsado", "Oculto / Modo Zen") */}
+        <DesktopSidebar
+          sidebarMode={sidebarMode}
+          lastVisibleMode={lastVisibleMode}
+          initialAthletes={initialAthletes}
+          onToggleExpandCollapse={handleToggleExpandCollapse}
+          onHideSidebar={handleHideSidebar}
+          onRestoreSidebar={handleRestoreSidebar}
+        />
 
-      {/* Elastic Main Workspace Container (Zero Horizontal Overflow) */}
-      <main
-        className={cn(
-          "flex-1 w-full min-w-0 overflow-x-hidden pb-28 transition-[padding] duration-300 ease-in-out lg:pb-10",
-          sidebarMode === "expanded" && "lg:pl-64",
-          sidebarMode === "collapsed" && "lg:pl-20",
-          sidebarMode === "hidden" && "lg:pl-0"
-        )}
-      >
-        <div className="mx-auto w-full min-w-0 max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
-          {children}
-        </div>
-      </main>
+        {/* Elastic Main Workspace Container (Zero Horizontal Overflow) */}
+        <main
+          className={cn(
+            "flex-1 w-full min-w-0 overflow-x-hidden pb-28 transition-[padding] duration-300 ease-in-out lg:pb-10",
+            sidebarMode === "expanded" && "lg:pl-64",
+            sidebarMode === "collapsed" && "lg:pl-20",
+            sidebarMode === "hidden" && "lg:pl-0"
+          )}
+        >
+          <div className="mx-auto w-full min-w-0 max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8">
+            {children}
+          </div>
+        </main>
 
-      {/* Mobile Navigation: Fixed Bottom Tab Bar ("Chão de Fábrica") */}
-      <MobileBottomBar />
-    </div>
+        {/* Mobile Navigation: Fixed Bottom Tab Bar ("Chão de Fábrica") */}
+        <MobileBottomBar />
+      </div>
+    </AthleteSelectionContext.Provider>
   );
 }

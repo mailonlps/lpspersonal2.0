@@ -15,12 +15,18 @@ export function notifyAthletesUpdated(activeCount: number) {
   );
 }
 
-export function notifyAthleteSelected(athleteId: string) {
+export function notifyAthleteSelected(
+  athleteId: string,
+  athlete?: AthleteRecord
+) {
   if (typeof window === "undefined") return;
   window.dispatchEvent(
-    new CustomEvent<{ athleteId: string }>(ATHLETE_SELECTED_EVENT, {
-      detail: { athleteId },
-    })
+    new CustomEvent<{ athleteId: string; athlete?: AthleteRecord }>(
+      ATHLETE_SELECTED_EVENT,
+      {
+        detail: { athleteId, athlete },
+      }
+    )
   );
 }
 
@@ -50,24 +56,20 @@ export async function fetchAthletesFromSupabase(): Promise<AthleteRecord[]> {
   if (!supabase) return readLocalFallbackAthletes();
 
   try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) return readLocalFallbackAthletes();
-
     const { data: rows, error } = await supabase
       .from("athletes")
-      .select("id, trainer_id, name, email, status, created_at")
-      .eq("trainer_id", user.id)
+      .select("id, name, email, status, created_at")
+      .eq("status", "ativo")
       .order("created_at", { ascending: false });
 
     if (!error && Array.isArray(rows)) {
       const mapped: AthleteRecord[] = rows.map((row) => ({
         id: String(row.id),
-        trainer_id: String(row.trainer_id ?? user.id),
-        name: String(row.name),
-        email: String(row.email),
+        trainer_id: String(
+          (row as Record<string, unknown>).trainer_id ?? ""
+        ),
+        name: String(row.name ?? "Atleta LPS"),
+        email: String(row.email ?? ""),
         status: row.status === "inativo" ? "inativo" : "ativo",
         created_at: String(row.created_at ?? new Date().toISOString()),
       }));
@@ -76,7 +78,7 @@ export async function fetchAthletesFromSupabase(): Promise<AthleteRecord[]> {
       return mapped;
     }
   } catch (err) {
-    console.error("[LPS Athletes] Erro ao buscar atletas:", err);
+    console.error("[LPS Athletes] Erro ao buscar atletas no Supabase:", err);
   }
 
   const localFallback = readLocalFallbackAthletes();
@@ -119,22 +121,21 @@ export async function createAthleteInSupabase(
     const trimmedName = input.name.trim();
     const trimmedEmail = input.email.trim().toLowerCase();
 
-    // 1. Primary path: Insert into public.athletes table protected by RLS
+    // 1. Primary path: Insert into public.athletes table
     const { data: insertedRow, error: insertError } = await supabase
       .from("athletes")
       .insert({
-        trainer_id: user.id,
         name: trimmedName,
         email: trimmedEmail,
         status: "ativo",
       })
-      .select("id, trainer_id, name, email, status, created_at")
+      .select("id, name, email, status, created_at")
       .single();
 
     if (!insertError && insertedRow) {
       const record: AthleteRecord = {
         id: String(insertedRow.id),
-        trainer_id: String(insertedRow.trainer_id ?? user.id),
+        trainer_id: user.id,
         name: String(insertedRow.name),
         email: String(insertedRow.email),
         status: insertedRow.status === "inativo" ? "inativo" : "ativo",
@@ -222,8 +223,7 @@ export async function updateAthleteStatusInSupabase(
     await supabase
       .from("athletes")
       .update({ status: nextStatus })
-      .eq("id", athleteId)
-      .eq("trainer_id", user.id);
+      .eq("id", athleteId);
 
     const existingLocal = readLocalFallbackAthletes();
     if (existingLocal.length > 0) {

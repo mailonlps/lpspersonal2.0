@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import { AppShell } from "@/components/features/navigation/app-shell";
+import { fetchActiveAthletesServer } from "@/lib/server";
 import "./globals.css";
 
 const inter = Inter({
@@ -22,17 +23,19 @@ export const viewport: Viewport = {
   maximumScale: 1,
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const initialAthletes = await fetchActiveAthletesServer();
+
   return (
     <html lang="pt-BR" className="dark">
       <body
         className={`${inter.className} min-h-screen bg-zinc-950 bg-onyx-radial text-zinc-100 selection:bg-gold/25 selection:text-gold`}
       >
-        <AppShell>{children}</AppShell>
+        <AppShell initialAthletes={initialAthletes}>{children}</AppShell>
       </body>
     </html>
   );

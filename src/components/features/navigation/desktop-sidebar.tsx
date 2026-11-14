@@ -16,9 +16,10 @@ import {
   Users,
   Wifi,
 } from "lucide-react";
-import type {
-  SidebarMode,
-  VisibleSidebarMode,
+import {
+  useAthleteSelection,
+  type SidebarMode,
+  type VisibleSidebarMode,
 } from "@/components/features/navigation/app-shell";
 import { LPS_NAV_ITEMS } from "@/config/navigation";
 import {
@@ -34,6 +35,7 @@ import { cn } from "@/lib/utils";
 interface DesktopSidebarProps {
   sidebarMode: SidebarMode;
   lastVisibleMode: VisibleSidebarMode;
+  initialAthletes?: AthleteRecord[];
   onToggleExpandCollapse: () => void;
   onHideSidebar: () => void;
   onRestoreSidebar: () => void;
@@ -68,12 +70,14 @@ function extractTrainerDisplay(
 export function DesktopSidebar({
   sidebarMode,
   lastVisibleMode,
+  initialAthletes = [],
   onToggleExpandCollapse,
   onHideSidebar,
   onRestoreSidebar,
 }: DesktopSidebarProps) {
   const router = useRouter();
   const pathname = usePathname();
+  const athleteSelection = useAthleteSelection();
   const [activeId, setActiveId] = useState<string>("command-center");
   const [trainerInfo, setTrainerInfo] = useState<{
     name: string;
@@ -84,9 +88,14 @@ export function DesktopSidebar({
     initials: "LP",
     subtitle: "Sessão Ativa",
   });
-  const [athletesList, setAthletesList] = useState<AthleteRecord[]>([]);
-  const [athletesCount, setAthletesCount] = useState<number>(0);
-  const [selectedAthleteId, setSelectedAthleteId] = useState<string>("");
+  const [athletesList, setAthletesList] =
+    useState<AthleteRecord[]>(initialAthletes);
+  const [athletesCount, setAthletesCount] = useState<number>(
+    initialAthletes.filter((item) => item.status === "ativo").length
+  );
+  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(
+    initialAthletes.find((item) => item.status === "ativo")?.id ?? ""
+  );
   const [isCommandCenterFlyoutOpen, setIsCommandCenterFlyoutOpen] =
     useState<boolean>(false);
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
@@ -95,13 +104,35 @@ export function DesktopSidebar({
   const isCollapsed = sidebarMode === "collapsed";
   const isHidden = sidebarMode === "hidden";
 
+  // Keep local state synchronized with global AthleteSelectionContext
+  useEffect(() => {
+    if (athleteSelection && athleteSelection.athletes.length > 0) {
+      setAthletesList(athleteSelection.athletes);
+      const activeOnly = athleteSelection.athletes.filter(
+        (item) => item.status === "ativo"
+      );
+      setAthletesCount(activeOnly.length);
+    }
+    if (athleteSelection?.selectedAthleteId) {
+      setSelectedAthleteId(athleteSelection.selectedAthleteId);
+    }
+  }, [athleteSelection?.athletes, athleteSelection?.selectedAthleteId]);
+
   useEffect(() => {
     const supabase = createClient();
-    if (!supabase) return;
-
     let isMounted = true;
 
-    async function hydrateSidebarSession() {
+    async function hydrateSidebarData() {
+      const records = await fetchAthletesFromSupabase();
+      if (isMounted && records.length > 0) {
+        setAthletesList(records);
+        const activeOnly = records.filter((item) => item.status === "ativo");
+        setAthletesCount(activeOnly.length);
+        if (activeOnly[0]) {
+          setSelectedAthleteId((prev) => prev || activeOnly[0].id);
+        }
+      }
+
       if (!supabase) return;
       const {
         data: { user },
@@ -115,19 +146,9 @@ export function DesktopSidebar({
           : undefined;
 
       setTrainerInfo(extractTrainerDisplay(user.email, metaName));
-
-      const records = await fetchAthletesFromSupabase();
-      if (isMounted) {
-        setAthletesList(records);
-        const activeOnly = records.filter((item) => item.status === "ativo");
-        setAthletesCount(activeOnly.length);
-        if (activeOnly[0]) {
-          setSelectedAthleteId((prev) => prev || activeOnly[0].id);
-        }
-      }
     }
 
-    void hydrateSidebarSession();
+    void hydrateSidebarData();
 
     function handleAthletesUpdated(event: Event) {
       const customEvent = event as CustomEvent<{ count: number }>;
@@ -137,6 +158,8 @@ export function DesktopSidebar({
       void fetchAthletesFromSupabase().then((records) => {
         if (!isMounted) return;
         setAthletesList(records);
+        const activeOnly = records.filter((item) => item.status === "ativo");
+        setAthletesCount(activeOnly.length);
       });
     }
 
@@ -150,25 +173,25 @@ export function DesktopSidebar({
     window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
     window.addEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
 
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!isMounted) return;
-      const user = session?.user;
-      if (user) {
-        const metaName =
-          typeof user.user_metadata?.full_name === "string"
-            ? user.user_metadata.full_name
-            : undefined;
-        setTrainerInfo(extractTrainerDisplay(user.email, metaName));
+    const authSubscription = supabase?.auth.onAuthStateChange(
+      (_event, session) => {
+        if (!isMounted) return;
+        const user = session?.user;
+        if (user) {
+          const metaName =
+            typeof user.user_metadata?.full_name === "string"
+              ? user.user_metadata.full_name
+              : undefined;
+          setTrainerInfo(extractTrainerDisplay(user.email, metaName));
+        }
       }
-    });
+    );
 
     return () => {
       isMounted = false;
       window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
       window.removeEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
-      subscription.unsubscribe();
+      authSubscription?.data.subscription.unsubscribe();
     };
   }, []);
 
@@ -453,7 +476,14 @@ export function DesktopSidebar({
                                     type="button"
                                     onClick={() => {
                                       setSelectedAthleteId(athlete.id);
-                                      notifyAthleteSelected(athlete.id);
+                                      athleteSelection?.selectAthlete(
+                                        athlete.id,
+                                        athlete
+                                      );
+                                      notifyAthleteSelected(
+                                        athlete.id,
+                                        athlete
+                                      );
                                       setIsCommandCenterFlyoutOpen(false);
                                       if (pathname !== "/") {
                                         router.push("/");

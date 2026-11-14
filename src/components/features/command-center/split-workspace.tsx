@@ -22,6 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AddAthleteModal } from "@/components/features/athletes/add-athlete-modal";
+import { useAthleteSelection } from "@/components/features/navigation/app-shell";
 import { WorkoutPrescriptionBuilder } from "@/components/features/workouts/workout-prescription-builder";
 import { EmptyState } from "@/components/ui/empty-state";
 import { GlassCard } from "@/components/ui/glass-card";
@@ -72,10 +73,16 @@ export function SplitWorkspace({
   complianceRate,
   trainerName,
 }: SplitWorkspaceProps) {
-  const [athletes, setAthletes] = useState<AthleteRecord[]>(initialAthletes);
+  const athleteSelection = useAthleteSelection();
+  const [athletes, setAthletes] = useState<AthleteRecord[]>(
+    initialAthletes.length > 0
+      ? initialAthletes
+      : athleteSelection?.athletes ?? []
+  );
   const [selectedAthleteId, setSelectedAthleteId] = useState<string>(
-    initialAthletes.find((a) => a.status === "ativo")?.id ??
-      student?.id ??
+    athleteSelection?.selectedAthleteId ||
+      initialAthletes.find((a) => a.status === "ativo")?.id ||
+      student?.id ||
       ""
   );
   const [activeWorkout, setActiveWorkout] = useState<WorkoutRecord | null>(
@@ -93,6 +100,16 @@ export function SplitWorkspace({
     null
   );
 
+  // Sync with global AthleteSelectionContext when Flyout Menu updates selected athlete
+  useEffect(() => {
+    if (athleteSelection?.athletes && athleteSelection.athletes.length > 0) {
+      setAthletes(athleteSelection.athletes);
+    }
+    if (athleteSelection?.selectedAthleteId) {
+      setSelectedAthleteId(athleteSelection.selectedAthleteId);
+    }
+  }, [athleteSelection?.athletes, athleteSelection?.selectedAthleteId]);
+
   // Hydrate latest athletes from Supabase browser client on mount
   useEffect(() => {
     const cleanupTimer = window.setTimeout(() => {
@@ -107,6 +124,7 @@ export function SplitWorkspace({
     fetchAthletesFromSupabase().then((remoteAthletes) => {
       if (!active || remoteAthletes.length === 0) return;
       setAthletes(remoteAthletes);
+      athleteSelection?.setAthletes(remoteAthletes);
       const firstActive = remoteAthletes.find(
         (item) => item.status === "ativo"
       );
@@ -120,9 +138,18 @@ export function SplitWorkspace({
     });
 
     function handleExternalAthleteSelected(event: Event) {
-      const customEvent = event as CustomEvent<{ athleteId: string }>;
+      const customEvent = event as CustomEvent<{
+        athleteId: string;
+        athlete?: AthleteRecord;
+      }>;
       if (customEvent.detail?.athleteId) {
         setSelectedAthleteId(customEvent.detail.athleteId);
+      }
+      if (customEvent.detail?.athlete) {
+        const incoming = customEvent.detail.athlete;
+        setAthletes((prev) =>
+          prev.some((a) => a.id === incoming.id) ? prev : [incoming, ...prev]
+        );
       }
     }
 
@@ -202,7 +229,8 @@ export function SplitWorkspace({
       return next;
     });
     setSelectedAthleteId(newAthlete.id);
-    notifyAthleteSelected(newAthlete.id);
+    athleteSelection?.selectAthlete(newAthlete.id, newAthlete);
+    notifyAthleteSelected(newAthlete.id, newAthlete);
   }
 
   async function handleToggleAthleteStatus(athlete: AthleteRecord) {
@@ -409,7 +437,11 @@ export function SplitWorkspace({
                   </button>
                 </div>
                 <p className="mt-0.5 truncate text-xs text-zinc-400">
-                  E-mail:{" "}
+                  ID:{" "}
+                  <strong className="text-zinc-200">
+                    {selectedAthleteRecord.id.slice(0, 8)}
+                  </strong>{" "}
+                  • E-mail:{" "}
                   <strong className="text-zinc-200">
                     {selectedAthleteRecord.email}
                   </strong>{" "}

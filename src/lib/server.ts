@@ -75,6 +75,39 @@ async function withTimeout<T>(
   ]);
 }
 
+export async function fetchActiveAthletesServer(): Promise<AthleteRecord[]> {
+  const supabase = createClient();
+  if (!supabase) return [];
+
+  try {
+    const queryResult = await withTimeout(
+      supabase
+        .from("athletes")
+        .select("id, name, email, status, created_at")
+        .eq("status", "ativo")
+        .order("created_at", { ascending: false }),
+      2000
+    );
+
+    if (queryResult && !queryResult.error && Array.isArray(queryResult.data)) {
+      return queryResult.data.map((row) => ({
+        id: String(row.id),
+        trainer_id: String(
+          (row as Record<string, unknown>).trainer_id ?? ""
+        ),
+        name: String(row.name ?? "Atleta LPS"),
+        email: String(row.email ?? ""),
+        status: row.status === "inativo" ? "inativo" : "ativo",
+        created_at: String(row.created_at ?? new Date().toISOString()),
+      }));
+    }
+  } catch (err) {
+    console.error("[LPS Server] Erro ao buscar atletas ativos:", err);
+  }
+
+  return [];
+}
+
 export async function getCommandCenterSnapshot(): Promise<CommandCenterSnapshot> {
   const supabase = createClient();
 
@@ -125,32 +158,26 @@ export async function getCommandCenterSnapshot(): Promise<CommandCenterSnapshot>
     const queryResult = await withTimeout(
       supabase
         .from("athletes")
-        .select("id, trainer_id, name, email, status, created_at")
-        .eq("trainer_id", user.id)
+        .select("id, name, email, status, created_at")
+        .eq("status", "ativo")
         .order("created_at", { ascending: false }),
-      1500
+      2000
     );
 
     if (queryResult && !queryResult.error && Array.isArray(queryResult.data)) {
       athletes = queryResult.data.map((row) => ({
         id: String(row.id),
-        trainer_id: String(row.trainer_id ?? user.id),
+        trainer_id: String(
+          (row as Record<string, unknown>).trainer_id ?? user.id
+        ),
         name: String(row.name ?? "Atleta LPS"),
         email: String(row.email ?? ""),
         status: row.status === "inativo" ? "inativo" : "ativo",
         created_at: String(row.created_at ?? new Date().toISOString()),
       }));
-    } else if (Array.isArray(user.user_metadata?.lps_athletes)) {
-      athletes = (user.user_metadata.lps_athletes as AthleteRecord[]).filter(
-        (item) => item && typeof item.name === "string"
-      );
     }
-  } catch {
-    if (Array.isArray(user.user_metadata?.lps_athletes)) {
-      athletes = (user.user_metadata.lps_athletes as AthleteRecord[]).filter(
-        (item) => item && typeof item.name === "string"
-      );
-    }
+  } catch (err) {
+    console.error("[LPS Server] Erro ao buscar atletas no snapshot:", err);
   }
 
   const activeAthletes = athletes.filter((item) => item.status === "ativo");
