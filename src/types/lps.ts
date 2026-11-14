@@ -55,6 +55,7 @@ export interface YouTubeSearchVideoItem {
   channelTitle: string;
   thumbnailUrl: string;
   durationHint?: string;
+  isShort?: boolean;
 }
 
 export interface WebImageSearchResultItem {
