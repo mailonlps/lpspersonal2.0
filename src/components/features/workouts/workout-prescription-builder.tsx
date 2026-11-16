@@ -71,6 +71,75 @@ interface WorkoutPrescriptionBuilderProps {
 const REPS_PRESETS = ["4-6", "6-8", "8-10", "10-12", "12-15", "Falha"];
 const REST_PRESETS = [60, 90, 120, 150];
 
+// Auto-Scroll Sensor Parameters for Drag & Drop near Viewport / Container Edges
+const AUTO_SCROLL_EDGE_THRESHOLD_PX = 110;
+const AUTO_SCROLL_MIN_SPEED_PX = 2.5;
+const AUTO_SCROLL_MAX_SPEED_PX = 18;
+
+function calculateEdgeAutoScrollDelta(
+  clientY: number,
+  topBoundary: number,
+  bottomBoundary: number
+): number {
+  const topThreshold = topBoundary + AUTO_SCROLL_EDGE_THRESHOLD_PX;
+  const bottomThreshold = bottomBoundary - AUTO_SCROLL_EDGE_THRESHOLD_PX;
+
+  if (clientY < topThreshold) {
+    const distanceInsideZone = Math.max(0, clientY - topBoundary);
+    const intensity = Math.min(
+      1,
+      Math.max(
+        0,
+        (AUTO_SCROLL_EDGE_THRESHOLD_PX - distanceInsideZone) /
+          AUTO_SCROLL_EDGE_THRESHOLD_PX
+      )
+    );
+    const speed =
+      AUTO_SCROLL_MIN_SPEED_PX +
+      (AUTO_SCROLL_MAX_SPEED_PX - AUTO_SCROLL_MIN_SPEED_PX) *
+        (intensity * intensity);
+    return -speed;
+  }
+
+  if (clientY > bottomThreshold) {
+    const distanceInsideZone = Math.max(0, bottomBoundary - clientY);
+    const intensity = Math.min(
+      1,
+      Math.max(
+        0,
+        (AUTO_SCROLL_EDGE_THRESHOLD_PX - distanceInsideZone) /
+          AUTO_SCROLL_EDGE_THRESHOLD_PX
+      )
+    );
+    const speed =
+      AUTO_SCROLL_MIN_SPEED_PX +
+      (AUTO_SCROLL_MAX_SPEED_PX - AUTO_SCROLL_MIN_SPEED_PX) *
+        (intensity * intensity);
+    return speed;
+  }
+
+  return 0;
+}
+
+function findScrollableContainer(
+  startElement: HTMLElement | null
+): HTMLElement | null {
+  if (typeof window === "undefined" || !startElement) return null;
+  let current: HTMLElement | null = startElement.parentElement;
+  while (current && current !== document.body && current !== document.documentElement) {
+    const style = window.getComputedStyle(current);
+    const overflowY = style.overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      current.scrollHeight > current.clientHeight + 2
+    ) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
 function getViewportPoint(
   event: MouseEvent | TouchEvent | PointerEvent,
   point: { x: number; y: number }
@@ -144,7 +213,14 @@ export function WorkoutPrescriptionBuilder({
   );
 
   const draggingLooseExerciseIdRef = useRef<string | null>(null);
+  const draggingSourceBlockKeyRef = useRef<string | null>(null);
   const dropTargetBlockKeyRef = useRef<string | null>(null);
+  const isDraggingBlockRef = useRef<boolean>(false);
+  const dragPointerViewportPointRef = useRef<{ x: number; y: number } | null>(
+    null
+  );
+  const autoScrollRafRef = useRef<number | null>(null);
+  const scrollAnchorElementRef = useRef<HTMLElement | null>(null);
   const supersetContainerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const blockDropZoneRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastWorkoutIdRef = useRef<string | undefined>(workout?.id);
@@ -525,27 +601,10 @@ export function WorkoutPrescriptionBuilder({
     scheduleStructureSync(swappedList);
   }
 
-  // Hit-test pointer against existing block containers & drop zones during loose exercise drag
-  function handleLooseExerciseDragStart(
-    exerciseId: string,
-    sourceBlockKey: string
-  ) {
-    setOpenMenuExerciseId(null);
-    draggingLooseExerciseIdRef.current = exerciseId;
-    setDraggingLooseExerciseId(exerciseId);
-    dropTargetBlockKeyRef.current = null;
-    setDropTargetBlockKey(null);
-    void sourceBlockKey;
-  }
-
-  function handleLooseExerciseDrag(
+  function evaluateDropTargetAtViewportPoint(
     sourceBlockKey: string,
-    event: MouseEvent | TouchEvent | PointerEvent,
-    info: PanInfo
+    pt: { x: number; y: number }
   ) {
-    if (!draggingLooseExerciseIdRef.current) return;
-
-    const pt = getViewportPoint(event, info.point);
     let matchedBlockKey: string | null = null;
 
     // 1. Check existing grouped block containers (entire GlassCard container is a drop target)
@@ -584,7 +643,174 @@ export function WorkoutPrescriptionBuilder({
     }
   }
 
-  function handleLooseExerciseDragEnd() {
+  function stopAutoScrollLoop() {
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  }
+
+  function startAutoScrollLoop() {
+    if (typeof window === "undefined" || autoScrollRafRef.current !== null) {
+      return;
+    }
+
+    const step = () => {
+      if (!isDraggingBlockRef.current) {
+        autoScrollRafRef.current = null;
+        return;
+      }
+
+      const pt = dragPointerViewportPointRef.current;
+      if (pt) {
+        let scrolled = false;
+
+        // 1. Scroll any vertically scrollable container ancestor if present
+        const scrollContainer = findScrollableContainer(
+          scrollAnchorElementRef.current
+        );
+        if (scrollContainer) {
+          const containerRect = scrollContainer.getBoundingClientRect();
+          const containerDelta = calculateEdgeAutoScrollDelta(
+            pt.y,
+            Math.max(0, containerRect.top),
+            Math.min(window.innerHeight, containerRect.bottom)
+          );
+          if (containerDelta !== 0) {
+            const prevTop = scrollContainer.scrollTop;
+            scrollContainer.scrollTop += containerDelta;
+            if (scrollContainer.scrollTop !== prevTop) {
+              scrolled = true;
+            }
+          }
+        }
+
+        // 2. Scroll the main window / document viewport when near top or bottom edges
+        const windowDelta = calculateEdgeAutoScrollDelta(
+          pt.y,
+          0,
+          window.innerHeight
+        );
+        if (windowDelta !== 0) {
+          const prevWindowY = window.scrollY;
+          window.scrollBy(0, windowDelta);
+          if (window.scrollY !== prevWindowY) {
+            scrolled = true;
+          }
+        }
+
+        // 3. Re-evaluate drop target under stationary pointer while page auto-scrolls
+        if (
+          scrolled &&
+          draggingLooseExerciseIdRef.current &&
+          draggingSourceBlockKeyRef.current
+        ) {
+          evaluateDropTargetAtViewportPoint(
+            draggingSourceBlockKeyRef.current,
+            pt
+          );
+        }
+      }
+
+      autoScrollRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    autoScrollRafRef.current = window.requestAnimationFrame(step);
+  }
+
+  // Cleanup auto-scroll animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep pointer coordinates updated globally while dragging so holding near the edge continues scrolling smoothly
+  useEffect(() => {
+    function handleGlobalPointerMove(e: PointerEvent | MouseEvent) {
+      if (!isDraggingBlockRef.current) return;
+      dragPointerViewportPointRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+      };
+    }
+
+    function handleGlobalTouchMove(e: TouchEvent) {
+      if (!isDraggingBlockRef.current || e.touches.length === 0) return;
+      dragPointerViewportPointRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+      };
+    }
+
+    window.addEventListener("pointermove", handleGlobalPointerMove, {
+      passive: true,
+    });
+    window.addEventListener("touchmove", handleGlobalTouchMove, {
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener("pointermove", handleGlobalPointerMove);
+      window.removeEventListener("touchmove", handleGlobalTouchMove);
+    };
+  }, []);
+
+  // Hit-test pointer against existing block containers & drop zones + start Auto-Scroll sensor
+  function handleBlockDragStart(
+    block: ExerciseBlock,
+    isSuperset: boolean,
+    event: MouseEvent | TouchEvent | PointerEvent,
+    info: PanInfo
+  ) {
+    setOpenMenuExerciseId(null);
+    isDraggingBlockRef.current = true;
+    draggingSourceBlockKeyRef.current = block.blockKey;
+    dragPointerViewportPointRef.current = getViewportPoint(event, info.point);
+
+    if (!isSuperset && block.items[0]) {
+      const exerciseId = block.items[0].exercise.id;
+      draggingLooseExerciseIdRef.current = exerciseId;
+      setDraggingLooseExerciseId(exerciseId);
+      dropTargetBlockKeyRef.current = null;
+      setDropTargetBlockKey(null);
+    } else {
+      draggingLooseExerciseIdRef.current = null;
+      setDraggingLooseExerciseId(null);
+      dropTargetBlockKeyRef.current = null;
+      setDropTargetBlockKey(null);
+    }
+
+    startAutoScrollLoop();
+  }
+
+  function handleBlockDrag(
+    sourceBlockKey: string,
+    isSuperset: boolean,
+    event: MouseEvent | TouchEvent | PointerEvent,
+    info: PanInfo
+  ) {
+    const pt = getViewportPoint(event, info.point);
+    dragPointerViewportPointRef.current = pt;
+
+    if (!isDraggingBlockRef.current) {
+      isDraggingBlockRef.current = true;
+      startAutoScrollLoop();
+    }
+
+    if (!isSuperset && draggingLooseExerciseIdRef.current) {
+      evaluateDropTargetAtViewportPoint(sourceBlockKey, pt);
+    }
+  }
+
+  function handleBlockDragEnd() {
+    isDraggingBlockRef.current = false;
+    draggingSourceBlockKeyRef.current = null;
+    dragPointerViewportPointRef.current = null;
+    stopAutoScrollLoop();
+
     const draggedId = draggingLooseExerciseIdRef.current;
     const targetKey = dropTargetBlockKeyRef.current;
 
@@ -942,7 +1168,12 @@ export function WorkoutPrescriptionBuilder({
         </form>
 
         {/* 2. Drag-and-Drop Biomechanical Sequence & Free Attachment */}
-        <div className="space-y-3 border-t border-zinc-800/80 pt-4">
+        <div
+          ref={(node) => {
+            scrollAnchorElementRef.current = node;
+          }}
+          className="space-y-3 border-t border-zinc-800/80 pt-4"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <span className="text-xs font-semibold uppercase tracking-wider text-gold">
@@ -998,24 +1229,13 @@ export function WorkoutPrescriptionBuilder({
                     key={block.blockKey}
                     value={block}
                     whileDrag={{ scale: 1.015, zIndex: 40 }}
-                    onDragStart={
-                      !isSuperset
-                        ? () =>
-                            handleLooseExerciseDragStart(
-                              block.items[0].exercise.id,
-                              block.blockKey
-                            )
-                        : undefined
+                    onDragStart={(event, info) =>
+                      handleBlockDragStart(block, isSuperset, event, info)
                     }
-                    onDrag={
-                      !isSuperset
-                        ? (event, info) =>
-                            handleLooseExerciseDrag(block.blockKey, event, info)
-                        : undefined
+                    onDrag={(event, info) =>
+                      handleBlockDrag(block.blockKey, isSuperset, event, info)
                     }
-                    onDragEnd={
-                      !isSuperset ? handleLooseExerciseDragEnd : undefined
-                    }
+                    onDragEnd={handleBlockDragEnd}
                     className="relative select-none"
                   >
                     {isSuperset ? (
