@@ -200,6 +200,7 @@ export function WorkoutPrescriptionBuilder({
   const feedbackTimeoutRef = useRef<number | null>(null);
 
   // Free Drag-and-Drop Attachment State (Loose Exercise -> Existing Block Container)
+  const [isDraggingAnyBlock, setIsDraggingAnyBlock] = useState<boolean>(false);
   const [draggingLooseExerciseId, setDraggingLooseExerciseId] = useState<
     string | null
   >(null);
@@ -221,6 +222,7 @@ export function WorkoutPrescriptionBuilder({
   );
   const autoScrollRafRef = useRef<number | null>(null);
   const scrollAnchorElementRef = useRef<HTMLElement | null>(null);
+  const sequenceBoundaryRef = useRef<HTMLDivElement | null>(null);
   const supersetContainerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const blockDropZoneRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastWorkoutIdRef = useRef<string | undefined>(workout?.id);
@@ -603,8 +605,19 @@ export function WorkoutPrescriptionBuilder({
 
   function evaluateDropTargetAtViewportPoint(
     sourceBlockKey: string,
-    pt: { x: number; y: number }
+    rawPt: { x: number; y: number }
   ) {
+    // Strictly clamp hit-test coordinates within the physical bounding box of "Sequência e Agrupamentos Biomecânicos"
+    const boundaryEl =
+      sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
+    const boundaryRect = boundaryEl?.getBoundingClientRect();
+    const pt = boundaryRect
+      ? {
+          x: Math.min(boundaryRect.right, Math.max(boundaryRect.left, rawPt.x)),
+          y: Math.min(boundaryRect.bottom, Math.max(boundaryRect.top, rawPt.y)),
+        }
+      : rawPt;
+
     let matchedBlockKey: string | null = null;
 
     // 1. Check existing grouped block containers (entire GlassCard container is a drop target)
@@ -664,6 +677,18 @@ export function WorkoutPrescriptionBuilder({
       const pt = dragPointerViewportPointRef.current;
       if (pt) {
         let scrolled = false;
+        const boundaryEl =
+          sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
+        const boundaryRect = boundaryEl?.getBoundingClientRect();
+
+        // Visible top and bottom boundaries of the "Sequência e Agrupamentos Biomecânicos" container
+        const visibleTop = boundaryRect
+          ? Math.max(0, boundaryRect.top)
+          : 0;
+        const visibleBottom = boundaryRect
+          ? Math.min(window.innerHeight, boundaryRect.bottom)
+          : window.innerHeight;
+        const clampedY = Math.min(visibleBottom, Math.max(visibleTop, pt.y));
 
         // 1. Scroll any vertically scrollable container ancestor if present
         const scrollContainer = findScrollableContainer(
@@ -672,9 +697,9 @@ export function WorkoutPrescriptionBuilder({
         if (scrollContainer) {
           const containerRect = scrollContainer.getBoundingClientRect();
           const containerDelta = calculateEdgeAutoScrollDelta(
-            pt.y,
-            Math.max(0, containerRect.top),
-            Math.min(window.innerHeight, containerRect.bottom)
+            clampedY,
+            Math.max(visibleTop, containerRect.top),
+            Math.min(visibleBottom, containerRect.bottom)
           );
           if (containerDelta !== 0) {
             const prevTop = scrollContainer.scrollTop;
@@ -685,12 +710,23 @@ export function WorkoutPrescriptionBuilder({
           }
         }
 
-        // 2. Scroll the main window / document viewport when near top or bottom edges
-        const windowDelta = calculateEdgeAutoScrollDelta(
-          pt.y,
-          0,
-          window.innerHeight
+        // 2. Scroll the main window / document viewport when item hits top or bottom edges of the visible sequence container
+        const rawWindowDelta = calculateEdgeAutoScrollDelta(
+          clampedY,
+          visibleTop,
+          visibleBottom
         );
+        const canScrollUpToRevealSequence =
+          !boundaryRect || boundaryRect.top < 24;
+        const canScrollDownToRevealSequence =
+          !boundaryRect || boundaryRect.bottom > window.innerHeight - 24;
+
+        const windowDelta =
+          (rawWindowDelta < 0 && canScrollUpToRevealSequence) ||
+          (rawWindowDelta > 0 && canScrollDownToRevealSequence)
+            ? rawWindowDelta
+            : 0;
+
         if (windowDelta !== 0) {
           const prevWindowY = window.scrollY;
           window.scrollBy(0, windowDelta);
@@ -767,6 +803,7 @@ export function WorkoutPrescriptionBuilder({
   ) {
     setOpenMenuExerciseId(null);
     isDraggingBlockRef.current = true;
+    setIsDraggingAnyBlock(true);
     draggingSourceBlockKeyRef.current = block.blockKey;
     dragPointerViewportPointRef.current = getViewportPoint(event, info.point);
 
@@ -797,6 +834,7 @@ export function WorkoutPrescriptionBuilder({
 
     if (!isDraggingBlockRef.current) {
       isDraggingBlockRef.current = true;
+      setIsDraggingAnyBlock(true);
       startAutoScrollLoop();
     }
 
@@ -807,6 +845,7 @@ export function WorkoutPrescriptionBuilder({
 
   function handleBlockDragEnd() {
     isDraggingBlockRef.current = false;
+    setIsDraggingAnyBlock(false);
     draggingSourceBlockKeyRef.current = null;
     dragPointerViewportPointRef.current = null;
     stopAutoScrollLoop();
@@ -1209,35 +1248,53 @@ export function WorkoutPrescriptionBuilder({
               </p>
             </div>
           ) : (
-            <Reorder.Group
-              axis="y"
-              values={blocks}
-              onReorder={handleReorderBlocks}
-              className="space-y-3"
+            <div
+              ref={sequenceBoundaryRef}
+              className={cn(
+                "relative",
+                isDraggingAnyBlock && "overflow-hidden"
+              )}
             >
-              {blocks.map((block) => {
-                const isIntervalBlock = block.blockType === "interval";
-                const isSuperset = block.items.length >= 2 || isIntervalBlock;
-                const isDropTarget = dropTargetBlockKey === block.blockKey;
-                const nextKindLabelIfAttached = getNextBlockKindLabel(
-                  block.items.length,
-                  block.blockType
-                );
+              <Reorder.Group
+                axis="y"
+                values={blocks}
+                onReorder={handleReorderBlocks}
+                className="space-y-3"
+              >
+                {blocks.map((block) => {
+                  const isIntervalBlock = block.blockType === "interval";
+                  const isSuperset =
+                    block.items.length >= 2 || isIntervalBlock;
+                  const isDropTarget = dropTargetBlockKey === block.blockKey;
+                  const nextKindLabelIfAttached = getNextBlockKindLabel(
+                    block.items.length,
+                    block.blockType
+                  );
 
-                return (
-                  <Reorder.Item
-                    key={block.blockKey}
-                    value={block}
-                    whileDrag={{ scale: 1.015, zIndex: 40 }}
-                    onDragStart={(event, info) =>
-                      handleBlockDragStart(block, isSuperset, event, info)
-                    }
-                    onDrag={(event, info) =>
-                      handleBlockDrag(block.blockKey, isSuperset, event, info)
-                    }
-                    onDragEnd={handleBlockDragEnd}
-                    className="relative select-none"
-                  >
+                  return (
+                    <Reorder.Item
+                      key={block.blockKey}
+                      value={block}
+                      drag="y"
+                      dragDirectionLock
+                      dragConstraints={sequenceBoundaryRef}
+                      dragElastic={0}
+                      dragMomentum={false}
+                      whileDrag={{ scale: 1.01, zIndex: 40 }}
+                      onDragStart={(event, info) =>
+                        handleBlockDragStart(block, isSuperset, event, info)
+                      }
+                      onDrag={(event, info) =>
+                        handleBlockDrag(
+                          block.blockKey,
+                          isSuperset,
+                          event,
+                          info
+                        )
+                      }
+                      onDragEnd={handleBlockDragEnd}
+                      className="relative select-none"
+                    >
                     {isSuperset ? (
                       /* GROUPED BIOMECHANICAL BLOCK OR INTERVAL BLOCK GLASSCARD */
                       <div
@@ -1891,7 +1948,8 @@ export function WorkoutPrescriptionBuilder({
                   </Reorder.Item>
                 );
               })}
-            </Reorder.Group>
+              </Reorder.Group>
+            </div>
           )}
         </div>
       </GlassCard>
