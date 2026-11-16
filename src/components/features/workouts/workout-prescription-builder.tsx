@@ -1,7 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AnimatePresence, Reorder, motion, type PanInfo } from "framer-motion";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  AnimatePresence,
+  Reorder,
+  motion,
+  motionValue,
+  type MotionValue,
+  type PanInfo,
+} from "framer-motion";
 import {
   AlertCircle,
   ArrowDown,
@@ -220,6 +234,17 @@ export function WorkoutPrescriptionBuilder({
   const dragPointerViewportPointRef = useRef<{ x: number; y: number } | null>(
     null
   );
+  const dragGrabAnchorRef = useRef<{
+    blockKey: string;
+    grabOffsetTop: number;
+    grabOffsetBottom: number;
+    itemHeight: number;
+    startPageX: number;
+  } | null>(null);
+  const blockMotionValuesRef = useRef<
+    Map<string, { x: MotionValue<number>; y: MotionValue<number> }>
+  >(new Map());
+  const blockItemElementRefs = useRef<Map<string, HTMLElement>>(new Map());
   const autoScrollRafRef = useRef<number | null>(null);
   const scrollAnchorElementRef = useRef<HTMLElement | null>(null);
   const sequenceBoundaryRef = useRef<HTMLDivElement | null>(null);
@@ -656,6 +681,161 @@ export function WorkoutPrescriptionBuilder({
     }
   }
 
+  function getOrCreateBlockMotionValues(blockKey: string): {
+    x: MotionValue<number>;
+    y: MotionValue<number>;
+  } {
+    let existing = blockMotionValuesRef.current.get(blockKey);
+    if (!existing) {
+      existing = {
+        x: motionValue(0),
+        y: motionValue(0),
+      };
+      blockMotionValuesRef.current.set(blockKey, existing);
+    }
+    return existing;
+  }
+
+  function handleItemPointerDownCapture(
+    blockKey: string,
+    event: ReactPointerEvent<HTMLElement>
+  ) {
+    const itemRect = event.currentTarget.getBoundingClientRect();
+    const scrollX =
+      typeof window !== "undefined"
+        ? window.scrollX || document.documentElement.scrollLeft || 0
+        : 0;
+    const grabOffsetTop = Math.max(
+      0,
+      Math.min(itemRect.height, event.clientY - itemRect.top)
+    );
+    const grabOffsetBottom = Math.max(0, itemRect.height - grabOffsetTop);
+
+    dragGrabAnchorRef.current = {
+      blockKey,
+      grabOffsetTop,
+      grabOffsetBottom,
+      itemHeight: itemRect.height,
+      startPageX: event.clientX + scrollX,
+    };
+    dragPointerViewportPointRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+    };
+  }
+
+  // Transform page point for Framer Motion's PanSession so the dragged item
+  // always incorporates the real-time scroll offset and stays clamped inside the sequence bounding box.
+  function transformDragPagePoint(point: { x: number; y: number }): {
+    x: number;
+    y: number;
+  } {
+    if (typeof window === "undefined") return point;
+
+    const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    const anchor = dragGrabAnchorRef.current;
+    const liveClientY =
+      isDraggingBlockRef.current && dragPointerViewportPointRef.current
+        ? dragPointerViewportPointRef.current.y
+        : point.y - scrollY;
+
+    const boundaryEl =
+      sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
+    const boundaryRect = boundaryEl?.getBoundingClientRect();
+
+    let clampedClientY = liveClientY;
+    if (boundaryRect) {
+      const grabTop = anchor?.grabOffsetTop ?? 28;
+      const grabBottom = anchor?.grabOffsetBottom ?? 28;
+      const minClientY = boundaryRect.top + grabTop;
+      const maxClientY = Math.max(
+        minClientY,
+        boundaryRect.bottom - grabBottom
+      );
+      clampedClientY = Math.min(
+        maxClientY,
+        Math.max(minClientY, liveClientY)
+      );
+    }
+
+    return {
+      x: anchor ? anchor.startPageX : point.x,
+      y: clampedClientY + scrollY,
+    };
+  }
+
+  // Dispatches a synthetic pointermove on window during auto-scroll frames so Framer Motion's
+  // internal PanSession updates its pageY history, velocity, and Reorder.Group order in real time.
+  function dispatchSyntheticPointerMoveForScroll(pt: { x: number; y: number }) {
+    if (typeof window === "undefined") return;
+    try {
+      const scrollX = window.scrollX || document.documentElement.scrollLeft || 0;
+      const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+      const syntheticEvt = new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        clientX: pt.x,
+        clientY: pt.y,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+      });
+      Object.defineProperty(syntheticEvt, "pageX", {
+        value: pt.x + scrollX,
+        configurable: true,
+      });
+      Object.defineProperty(syntheticEvt, "pageY", {
+        value: pt.y + scrollY,
+        configurable: true,
+      });
+      window.dispatchEvent(syntheticEvt);
+    } catch {
+      // Ignore if synthetic PointerEvent creation is restricted
+    }
+  }
+
+  // Closed-loop visual servo lock: guarantees the dragged card's visual top on screen
+  // stays 100% glued to the mouse cursor (accounting for scroll offset) and strictly inside the bounding box.
+  function syncDraggedCardToCursorAndScroll(pt: { x: number; y: number }) {
+    const activeBlockKey = draggingSourceBlockKeyRef.current;
+    if (!activeBlockKey) return;
+
+    const itemEl = blockItemElementRefs.current.get(activeBlockKey);
+    const mv = blockMotionValuesRef.current.get(activeBlockKey);
+    const anchor = dragGrabAnchorRef.current;
+    if (!itemEl || !mv) return;
+
+    const itemRect = itemEl.getBoundingClientRect();
+    const grabOffsetTop =
+      anchor && anchor.blockKey === activeBlockKey
+        ? anchor.grabOffsetTop
+        : Math.min(32, itemRect.height * 0.5);
+
+    let desiredViewportTop = pt.y - grabOffsetTop;
+
+    const boundaryEl =
+      sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
+    const boundaryRect = boundaryEl?.getBoundingClientRect();
+    if (boundaryRect) {
+      const minTop = boundaryRect.top;
+      const maxTop = Math.max(minTop, boundaryRect.bottom - itemRect.height);
+      desiredViewportTop = Math.min(
+        maxTop,
+        Math.max(minTop, desiredViewportTop)
+      );
+    }
+
+    const driftY = desiredViewportTop - itemRect.top;
+    if (Math.abs(driftY) > 0.25) {
+      mv.y.set(mv.y.get() + driftY);
+    }
+    if (mv.x.get() !== 0) {
+      mv.x.set(0);
+    }
+  }
+
   function stopAutoScrollLoop() {
     if (autoScrollRafRef.current !== null) {
       window.cancelAnimationFrame(autoScrollRafRef.current);
@@ -735,7 +915,13 @@ export function WorkoutPrescriptionBuilder({
           }
         }
 
-        // 3. Re-evaluate drop target under stationary pointer while page auto-scrolls
+        // 3. Synchronize Framer Motion's PanSession and visual DragOverlay anchor with the scroll offset
+        if (scrolled) {
+          dispatchSyntheticPointerMoveForScroll(pt);
+        }
+        syncDraggedCardToCursorAndScroll(pt);
+
+        // 4. Re-evaluate drop target under stationary pointer while page auto-scrolls
         if (
           scrolled &&
           draggingLooseExerciseIdRef.current &&
@@ -805,7 +991,32 @@ export function WorkoutPrescriptionBuilder({
     isDraggingBlockRef.current = true;
     setIsDraggingAnyBlock(true);
     draggingSourceBlockKeyRef.current = block.blockKey;
-    dragPointerViewportPointRef.current = getViewportPoint(event, info.point);
+    const pt = getViewportPoint(event, info.point);
+    dragPointerViewportPointRef.current = pt;
+
+    const itemEl = blockItemElementRefs.current.get(block.blockKey);
+    if (
+      itemEl &&
+      (!dragGrabAnchorRef.current ||
+        dragGrabAnchorRef.current.blockKey !== block.blockKey)
+    ) {
+      const itemRect = itemEl.getBoundingClientRect();
+      const scrollX =
+        typeof window !== "undefined"
+          ? window.scrollX || document.documentElement.scrollLeft || 0
+          : 0;
+      const grabOffsetTop = Math.max(
+        0,
+        Math.min(itemRect.height, pt.y - itemRect.top)
+      );
+      dragGrabAnchorRef.current = {
+        blockKey: block.blockKey,
+        grabOffsetTop,
+        grabOffsetBottom: Math.max(0, itemRect.height - grabOffsetTop),
+        itemHeight: itemRect.height,
+        startPageX: pt.x + scrollX,
+      };
+    }
 
     if (!isSuperset && block.items[0]) {
       const exerciseId = block.items[0].exercise.id;
@@ -820,6 +1031,7 @@ export function WorkoutPrescriptionBuilder({
       setDropTargetBlockKey(null);
     }
 
+    syncDraggedCardToCursorAndScroll(pt);
     startAutoScrollLoop();
   }
 
@@ -838,6 +1050,8 @@ export function WorkoutPrescriptionBuilder({
       startAutoScrollLoop();
     }
 
+    syncDraggedCardToCursorAndScroll(pt);
+
     if (!isSuperset && draggingLooseExerciseIdRef.current) {
       evaluateDropTargetAtViewportPoint(sourceBlockKey, pt);
     }
@@ -848,6 +1062,7 @@ export function WorkoutPrescriptionBuilder({
     setIsDraggingAnyBlock(false);
     draggingSourceBlockKeyRef.current = null;
     dragPointerViewportPointRef.current = null;
+    dragGrabAnchorRef.current = null;
     stopAutoScrollLoop();
 
     const draggedId = draggingLooseExerciseIdRef.current;
@@ -1270,14 +1485,36 @@ export function WorkoutPrescriptionBuilder({
                     block.items.length,
                     block.blockType
                   );
+                  const blockMotionValues = getOrCreateBlockMotionValues(
+                    block.blockKey
+                  );
 
                   return (
                     <Reorder.Item
                       key={block.blockKey}
                       value={block}
+                      ref={(node: HTMLElement | null) => {
+                        if (node) {
+                          blockItemElementRefs.current.set(
+                            block.blockKey,
+                            node
+                          );
+                        } else {
+                          blockItemElementRefs.current.delete(block.blockKey);
+                        }
+                      }}
+                      style={{
+                        x: blockMotionValues.x,
+                        y: blockMotionValues.y,
+                      }}
+                      transformPagePoint={transformDragPagePoint}
+                      onPointerDownCapture={(
+                        event: ReactPointerEvent<HTMLElement>
+                      ) =>
+                        handleItemPointerDownCapture(block.blockKey, event)
+                      }
                       drag="y"
                       dragDirectionLock
-                      dragConstraints={sequenceBoundaryRef}
                       dragElastic={0}
                       dragMomentum={false}
                       whileDrag={{ scale: 1.01, zIndex: 40 }}
