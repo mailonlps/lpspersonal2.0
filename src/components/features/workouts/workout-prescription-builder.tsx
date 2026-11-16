@@ -2,6 +2,7 @@
 
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,8 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CornerDownRight,
   Dumbbell,
   GripVertical,
@@ -213,9 +216,18 @@ export function WorkoutPrescriptionBuilder({
   } | null>(null);
   const feedbackTimeoutRef = useRef<number | null>(null);
 
-  // Free Drag-and-Drop Attachment State (Loose Exercise -> Existing Block Container)
+  // Collapsible / Accordion State for Containers (Strength Blocks, Bi-sets, Tabata/Circuits)
+  const [collapsedBlocks, setCollapsedBlocks] = useState<
+    Record<string, boolean>
+  >({});
+
+  // Free Drag-and-Drop Attachment & Sortable State
   const [isDraggingAnyBlock, setIsDraggingAnyBlock] = useState<boolean>(false);
+  const [draggingBlockKey, setDraggingBlockKey] = useState<string | null>(null);
   const [draggingLooseExerciseId, setDraggingLooseExerciseId] = useState<
+    string | null
+  >(null);
+  const [draggingInternalExerciseId, setDraggingInternalExerciseId] = useState<
     string | null
   >(null);
   const [dropTargetBlockKey, setDropTargetBlockKey] = useState<string | null>(
@@ -245,6 +257,26 @@ export function WorkoutPrescriptionBuilder({
     Map<string, { x: MotionValue<number>; y: MotionValue<number> }>
   >(new Map());
   const blockItemElementRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const lastBlockReorderAtRef = useRef<number>(0);
+
+  // Internal Exercise Sortable Refs (for reordering exercises inside a Block)
+  const draggingInternalExerciseRef = useRef<{
+    blockKey: string;
+    exerciseId: string;
+    grabOffsetTop: number;
+    grabOffsetBottom: number;
+    itemHeight: number;
+    startPageX: number;
+  } | null>(null);
+  const internalExerciseMotionValuesRef = useRef<
+    Map<string, { x: MotionValue<number>; y: MotionValue<number> }>
+  >(new Map());
+  const internalExerciseElementRefs = useRef<Map<string, HTMLElement>>(
+    new Map()
+  );
+  const blockInternalSpineRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastInternalReorderAtRef = useRef<number>(0);
+
   const autoScrollRafRef = useRef<number | null>(null);
   const scrollAnchorElementRef = useRef<HTMLElement | null>(null);
   const sequenceBoundaryRef = useRef<HTMLDivElement | null>(null);
@@ -254,6 +286,13 @@ export function WorkoutPrescriptionBuilder({
 
   const structureTimeoutRef = useRef<number | null>(null);
   const variableTimeoutRef = useRef<number | null>(null);
+
+  function toggleBlockCollapsed(blockKey: string) {
+    setCollapsedBlocks((prev) => ({
+      ...prev,
+      [blockKey]: !prev[blockKey],
+    }));
+  }
 
   // Hydrate intervalContainers when workout changes or exercises with interval supersetId exist
   useEffect(() => {
@@ -280,6 +319,7 @@ export function WorkoutPrescriptionBuilder({
       }
       setIntervalContainers(hydrated);
       setSelectedBlockKey(null);
+      setCollapsedBlocks({});
       return;
     }
 
@@ -312,6 +352,8 @@ export function WorkoutPrescriptionBuilder({
     () => buildBiomechanicalBlocks(exercises, intervalContainers),
     [exercises, intervalContainers]
   );
+  const blocksRef = useRef<ExerciseBlock[]>(blocks);
+  blocksRef.current = blocks;
 
   // Close 3-dots menu on Escape or outside click
   useEffect(() => {
@@ -645,39 +687,73 @@ export function WorkoutPrescriptionBuilder({
 
     let matchedBlockKey: string | null = null;
 
-    // 1. Check existing grouped block containers (entire GlassCard container is a drop target)
-    supersetContainerRefs.current.forEach((el, blockKey) => {
+    // Only explicit dashed Drop-Zone targets trigger fusion/attachment,
+    // allowing dragging over block headers/bodies to perform Sortable Reordering with visual displacement.
+    blockDropZoneRefs.current.forEach((el, blockKey) => {
       if (blockKey === sourceBlockKey || matchedBlockKey) return;
       const rect = el.getBoundingClientRect();
       if (
-        pt.x >= rect.left - 16 &&
-        pt.x <= rect.right + 16 &&
-        pt.y >= rect.top &&
-        pt.y <= rect.bottom
+        pt.x >= rect.left - 8 &&
+        pt.x <= rect.right + 8 &&
+        pt.y >= rect.top - 4 &&
+        pt.y <= rect.bottom + 4
       ) {
         matchedBlockKey = blockKey;
       }
     });
 
-    // 2. Check explicit drop-zone targets inside blocks (including single blocks to form BI-SET)
-    if (!matchedBlockKey) {
-      blockDropZoneRefs.current.forEach((el, blockKey) => {
-        if (blockKey === sourceBlockKey || matchedBlockKey) return;
-        const rect = el.getBoundingClientRect();
-        if (
-          pt.x >= rect.left - 12 &&
-          pt.x <= rect.right + 12 &&
-          pt.y >= rect.top - 6 &&
-          pt.y <= rect.bottom + 6
-        ) {
-          matchedBlockKey = blockKey;
-        }
-      });
-    }
-
     if (dropTargetBlockKeyRef.current !== matchedBlockKey) {
       dropTargetBlockKeyRef.current = matchedBlockKey;
       setDropTargetBlockKey(matchedBlockKey);
+    }
+  }
+
+  function checkLiveBlockReorder(pt: { x: number; y: number }) {
+    const activeBlockKey = draggingSourceBlockKeyRef.current;
+    if (!activeBlockKey || dropTargetBlockKeyRef.current) return;
+
+    const now = Date.now();
+    if (now - lastBlockReorderAtRef.current < 105) return;
+
+    const currentBlocks = blocksRef.current;
+    const currentIndex = currentBlocks.findIndex(
+      (b) => b.blockKey === activeBlockKey
+    );
+    if (currentIndex === -1) return;
+
+    // Check upward displacement against previous block
+    if (currentIndex > 0) {
+      const prevBlock = currentBlocks[currentIndex - 1];
+      const prevEl = blockItemElementRefs.current.get(prevBlock.blockKey);
+      if (prevEl) {
+        const prevRect = prevEl.getBoundingClientRect();
+        const prevMidY = prevRect.top + prevRect.height * 0.55;
+        if (pt.y < prevMidY) {
+          const nextOrder = [...currentBlocks];
+          const [moved] = nextOrder.splice(currentIndex, 1);
+          nextOrder.splice(currentIndex - 1, 0, moved);
+          lastBlockReorderAtRef.current = now;
+          handleReorderBlocks(nextOrder);
+          return;
+        }
+      }
+    }
+
+    // Check downward displacement against next block
+    if (currentIndex < currentBlocks.length - 1) {
+      const nextBlock = currentBlocks[currentIndex + 1];
+      const nextEl = blockItemElementRefs.current.get(nextBlock.blockKey);
+      if (nextEl) {
+        const nextRect = nextEl.getBoundingClientRect();
+        const nextMidY = nextRect.top + nextRect.height * 0.45;
+        if (pt.y > nextMidY) {
+          const nextOrder = [...currentBlocks];
+          const [moved] = nextOrder.splice(currentIndex, 1);
+          nextOrder.splice(currentIndex + 1, 0, moved);
+          lastBlockReorderAtRef.current = now;
+          handleReorderBlocks(nextOrder);
+        }
+      }
     }
   }
 
@@ -692,6 +768,21 @@ export function WorkoutPrescriptionBuilder({
         y: motionValue(0),
       };
       blockMotionValuesRef.current.set(blockKey, existing);
+    }
+    return existing;
+  }
+
+  function getOrCreateInternalExerciseMotionValues(exerciseId: string): {
+    x: MotionValue<number>;
+    y: MotionValue<number>;
+  } {
+    let existing = internalExerciseMotionValuesRef.current.get(exerciseId);
+    if (!existing) {
+      existing = {
+        x: motionValue(0),
+        y: motionValue(0),
+      };
+      internalExerciseMotionValuesRef.current.set(exerciseId, existing);
     }
     return existing;
   }
@@ -724,6 +815,37 @@ export function WorkoutPrescriptionBuilder({
     };
   }
 
+  function handleInternalExercisePointerDownCapture(
+    blockKey: string,
+    exerciseId: string,
+    event: ReactPointerEvent<HTMLElement>
+  ) {
+    event.stopPropagation();
+    const itemRect = event.currentTarget.getBoundingClientRect();
+    const scrollX =
+      typeof window !== "undefined"
+        ? window.scrollX || document.documentElement.scrollLeft || 0
+        : 0;
+    const grabOffsetTop = Math.max(
+      0,
+      Math.min(itemRect.height, event.clientY - itemRect.top)
+    );
+    const grabOffsetBottom = Math.max(0, itemRect.height - grabOffsetTop);
+
+    draggingInternalExerciseRef.current = {
+      blockKey,
+      exerciseId,
+      grabOffsetTop,
+      grabOffsetBottom,
+      itemHeight: itemRect.height,
+      startPageX: event.clientX + scrollX,
+    };
+    dragPointerViewportPointRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+    };
+  }
+
   // Transform page point for Framer Motion's PanSession so the dragged item
   // always incorporates the real-time scroll offset and stays clamped inside the sequence bounding box.
   function transformDragPagePoint(point: { x: number; y: number }): {
@@ -733,20 +855,24 @@ export function WorkoutPrescriptionBuilder({
     if (typeof window === "undefined") return point;
 
     const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
-    const anchor = dragGrabAnchorRef.current;
+    const internalAnchor = draggingInternalExerciseRef.current;
+    const anchor = internalAnchor ?? dragGrabAnchorRef.current;
     const liveClientY =
-      isDraggingBlockRef.current && dragPointerViewportPointRef.current
+      (isDraggingBlockRef.current || Boolean(internalAnchor)) &&
+      dragPointerViewportPointRef.current
         ? dragPointerViewportPointRef.current.y
         : point.y - scrollY;
 
-    const boundaryEl =
-      sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
+    const boundaryEl = internalAnchor
+      ? blockInternalSpineRefs.current.get(internalAnchor.blockKey) ??
+        sequenceBoundaryRef.current
+      : sequenceBoundaryRef.current ?? scrollAnchorElementRef.current;
     const boundaryRect = boundaryEl?.getBoundingClientRect();
 
     let clampedClientY = liveClientY;
     if (boundaryRect) {
-      const grabTop = anchor?.grabOffsetTop ?? 28;
-      const grabBottom = anchor?.grabOffsetBottom ?? 28;
+      const grabTop = anchor?.grabOffsetTop ?? 24;
+      const grabBottom = anchor?.grabOffsetBottom ?? 24;
       const minClientY = boundaryRect.top + grabTop;
       const maxClientY = Math.max(
         minClientY,
@@ -836,6 +962,99 @@ export function WorkoutPrescriptionBuilder({
     }
   }
 
+  function syncDraggedInternalExerciseToCursor(pt: { x: number; y: number }) {
+    const internalDrag = draggingInternalExerciseRef.current;
+    if (!internalDrag) return;
+
+    const itemEl = internalExerciseElementRefs.current.get(
+      internalDrag.exerciseId
+    );
+    const mv = internalExerciseMotionValuesRef.current.get(
+      internalDrag.exerciseId
+    );
+    if (!itemEl || !mv) return;
+
+    const itemRect = itemEl.getBoundingClientRect();
+    let desiredViewportTop = pt.y - internalDrag.grabOffsetTop;
+
+    const spineEl =
+      blockInternalSpineRefs.current.get(internalDrag.blockKey) ??
+      sequenceBoundaryRef.current;
+    const spineRect = spineEl?.getBoundingClientRect();
+    if (spineRect) {
+      const minTop = spineRect.top;
+      const maxTop = Math.max(minTop, spineRect.bottom - itemRect.height);
+      desiredViewportTop = Math.min(
+        maxTop,
+        Math.max(minTop, desiredViewportTop)
+      );
+    }
+
+    const driftY = desiredViewportTop - itemRect.top;
+    if (Math.abs(driftY) > 0.25) {
+      mv.y.set(mv.y.get() + driftY);
+    }
+    if (mv.x.get() !== 0) {
+      mv.x.set(0);
+    }
+  }
+
+  function checkLiveInternalExerciseReorder(
+    blockKey: string,
+    exerciseId: string,
+    pt: { x: number; y: number }
+  ) {
+    const now = Date.now();
+    if (now - lastInternalReorderAtRef.current < 95) return;
+
+    const targetBlock = blocksRef.current.find((b) => b.blockKey === blockKey);
+    if (!targetBlock || targetBlock.items.length < 2) return;
+
+    const currentSubIndex = targetBlock.items.findIndex(
+      (i) => i.exercise.id === exerciseId
+    );
+    if (currentSubIndex === -1) return;
+
+    // Check upward swap inside the block
+    if (currentSubIndex > 0) {
+      const prevExId = targetBlock.items[currentSubIndex - 1].exercise.id;
+      const prevEl = internalExerciseElementRefs.current.get(prevExId);
+      if (prevEl) {
+        const prevRect = prevEl.getBoundingClientRect();
+        if (pt.y < prevRect.top + prevRect.height * 0.55) {
+          lastInternalReorderAtRef.current = now;
+          handleSwapInsideBlock(blockKey, currentSubIndex, currentSubIndex - 1);
+          return;
+        }
+      }
+    }
+
+    // Check downward swap inside the block
+    if (currentSubIndex < targetBlock.items.length - 1) {
+      const nextExId = targetBlock.items[currentSubIndex + 1].exercise.id;
+      const nextEl = internalExerciseElementRefs.current.get(nextExId);
+      if (nextEl) {
+        const nextRect = nextEl.getBoundingClientRect();
+        if (pt.y > nextRect.top + nextRect.height * 0.45) {
+          lastInternalReorderAtRef.current = now;
+          handleSwapInsideBlock(blockKey, currentSubIndex, currentSubIndex + 1);
+        }
+      }
+    }
+  }
+
+  // Keep dragged block or internal exercise visually locked to cursor immediately after DOM reorder commits
+  useLayoutEffect(() => {
+    const pt = dragPointerViewportPointRef.current;
+    if (!pt) return;
+    if (isDraggingBlockRef.current && draggingSourceBlockKeyRef.current) {
+      syncDraggedCardToCursorAndScroll(pt);
+    }
+    if (draggingInternalExerciseRef.current) {
+      syncDraggedInternalExerciseToCursor(pt);
+    }
+  }, [blocks]);
+
   function stopAutoScrollLoop() {
     if (autoScrollRafRef.current !== null) {
       window.cancelAnimationFrame(autoScrollRafRef.current);
@@ -849,7 +1068,10 @@ export function WorkoutPrescriptionBuilder({
     }
 
     const step = () => {
-      if (!isDraggingBlockRef.current) {
+      if (
+        !isDraggingBlockRef.current &&
+        !draggingInternalExerciseRef.current
+      ) {
         autoScrollRafRef.current = null;
         return;
       }
@@ -919,18 +1141,26 @@ export function WorkoutPrescriptionBuilder({
         if (scrolled) {
           dispatchSyntheticPointerMoveForScroll(pt);
         }
-        syncDraggedCardToCursorAndScroll(pt);
 
-        // 4. Re-evaluate drop target under stationary pointer while page auto-scrolls
-        if (
-          scrolled &&
-          draggingLooseExerciseIdRef.current &&
-          draggingSourceBlockKeyRef.current
-        ) {
-          evaluateDropTargetAtViewportPoint(
-            draggingSourceBlockKeyRef.current,
+        if (draggingInternalExerciseRef.current) {
+          syncDraggedInternalExerciseToCursor(pt);
+          checkLiveInternalExerciseReorder(
+            draggingInternalExerciseRef.current.blockKey,
+            draggingInternalExerciseRef.current.exerciseId,
             pt
           );
+        } else {
+          syncDraggedCardToCursorAndScroll(pt);
+          if (
+            draggingLooseExerciseIdRef.current &&
+            draggingSourceBlockKeyRef.current
+          ) {
+            evaluateDropTargetAtViewportPoint(
+              draggingSourceBlockKeyRef.current,
+              pt
+            );
+          }
+          checkLiveBlockReorder(pt);
         }
       }
 
@@ -953,7 +1183,12 @@ export function WorkoutPrescriptionBuilder({
   // Keep pointer coordinates updated globally while dragging so holding near the edge continues scrolling smoothly
   useEffect(() => {
     function handleGlobalPointerMove(e: PointerEvent | MouseEvent) {
-      if (!isDraggingBlockRef.current) return;
+      if (
+        !isDraggingBlockRef.current &&
+        !draggingInternalExerciseRef.current
+      ) {
+        return;
+      }
       dragPointerViewportPointRef.current = {
         x: e.clientX,
         y: e.clientY,
@@ -961,7 +1196,13 @@ export function WorkoutPrescriptionBuilder({
     }
 
     function handleGlobalTouchMove(e: TouchEvent) {
-      if (!isDraggingBlockRef.current || e.touches.length === 0) return;
+      if (
+        (!isDraggingBlockRef.current &&
+          !draggingInternalExerciseRef.current) ||
+        e.touches.length === 0
+      ) {
+        return;
+      }
       dragPointerViewportPointRef.current = {
         x: e.touches[0].clientX,
         y: e.touches[0].clientY,
@@ -987,9 +1228,11 @@ export function WorkoutPrescriptionBuilder({
     event: MouseEvent | TouchEvent | PointerEvent,
     info: PanInfo
   ) {
+    if (draggingInternalExerciseRef.current) return;
     setOpenMenuExerciseId(null);
     isDraggingBlockRef.current = true;
     setIsDraggingAnyBlock(true);
+    setDraggingBlockKey(block.blockKey);
     draggingSourceBlockKeyRef.current = block.blockKey;
     const pt = getViewportPoint(event, info.point);
     dragPointerViewportPointRef.current = pt;
@@ -1041,12 +1284,14 @@ export function WorkoutPrescriptionBuilder({
     event: MouseEvent | TouchEvent | PointerEvent,
     info: PanInfo
   ) {
+    if (draggingInternalExerciseRef.current) return;
     const pt = getViewportPoint(event, info.point);
     dragPointerViewportPointRef.current = pt;
 
     if (!isDraggingBlockRef.current) {
       isDraggingBlockRef.current = true;
       setIsDraggingAnyBlock(true);
+      setDraggingBlockKey(sourceBlockKey);
       startAutoScrollLoop();
     }
 
@@ -1055,11 +1300,23 @@ export function WorkoutPrescriptionBuilder({
     if (!isSuperset && draggingLooseExerciseIdRef.current) {
       evaluateDropTargetAtViewportPoint(sourceBlockKey, pt);
     }
+
+    checkLiveBlockReorder(pt);
   }
 
   function handleBlockDragEnd() {
+    const activeBlockKey = draggingSourceBlockKeyRef.current;
+    if (activeBlockKey) {
+      const mv = blockMotionValuesRef.current.get(activeBlockKey);
+      if (mv) {
+        mv.x.set(0);
+        mv.y.set(0);
+      }
+    }
+
     isDraggingBlockRef.current = false;
     setIsDraggingAnyBlock(false);
+    setDraggingBlockKey(null);
     draggingSourceBlockKeyRef.current = null;
     dragPointerViewportPointRef.current = null;
     dragGrabAnchorRef.current = null;
@@ -1075,6 +1332,72 @@ export function WorkoutPrescriptionBuilder({
 
     if (draggedId && targetKey) {
       handleAttachExerciseToBlock(draggedId, targetKey);
+    }
+  }
+
+  function handleInternalExerciseDragStart(
+    blockKey: string,
+    exerciseId: string,
+    event: MouseEvent | TouchEvent | PointerEvent,
+    info: PanInfo
+  ) {
+    setOpenMenuExerciseId(null);
+    setDraggingInternalExerciseId(exerciseId);
+    const pt = getViewportPoint(event, info.point);
+    dragPointerViewportPointRef.current = pt;
+
+    const itemEl = internalExerciseElementRefs.current.get(exerciseId);
+    if (
+      itemEl &&
+      (!draggingInternalExerciseRef.current ||
+        draggingInternalExerciseRef.current.exerciseId !== exerciseId)
+    ) {
+      const itemRect = itemEl.getBoundingClientRect();
+      const scrollX =
+        typeof window !== "undefined"
+          ? window.scrollX || document.documentElement.scrollLeft || 0
+          : 0;
+      const grabOffsetTop = Math.max(
+        0,
+        Math.min(itemRect.height, pt.y - itemRect.top)
+      );
+      draggingInternalExerciseRef.current = {
+        blockKey,
+        exerciseId,
+        grabOffsetTop,
+        grabOffsetBottom: Math.max(0, itemRect.height - grabOffsetTop),
+        itemHeight: itemRect.height,
+        startPageX: pt.x + scrollX,
+      };
+    }
+
+    syncDraggedInternalExerciseToCursor(pt);
+    startAutoScrollLoop();
+  }
+
+  function handleInternalExerciseDrag(
+    blockKey: string,
+    exerciseId: string,
+    event: MouseEvent | TouchEvent | PointerEvent,
+    info: PanInfo
+  ) {
+    const pt = getViewportPoint(event, info.point);
+    dragPointerViewportPointRef.current = pt;
+    syncDraggedInternalExerciseToCursor(pt);
+    checkLiveInternalExerciseReorder(blockKey, exerciseId, pt);
+  }
+
+  function handleInternalExerciseDragEnd(exerciseId: string) {
+    const mv = internalExerciseMotionValuesRef.current.get(exerciseId);
+    if (mv) {
+      mv.x.set(0);
+      mv.y.set(0);
+    }
+    draggingInternalExerciseRef.current = null;
+    setDraggingInternalExerciseId(null);
+    if (!isDraggingBlockRef.current) {
+      dragPointerViewportPointRef.current = null;
+      stopAutoScrollLoop();
     }
   }
 
@@ -1480,7 +1803,9 @@ export function WorkoutPrescriptionBuilder({
                   const isIntervalBlock = block.blockType === "interval";
                   const isSuperset =
                     block.items.length >= 2 || isIntervalBlock;
+                  const isCollapsed = Boolean(collapsedBlocks[block.blockKey]);
                   const isDropTarget = dropTargetBlockKey === block.blockKey;
+                  const isBeingDragged = draggingBlockKey === block.blockKey;
                   const nextKindLabelIfAttached = getNextBlockKindLabel(
                     block.items.length,
                     block.blockType
@@ -1493,6 +1818,14 @@ export function WorkoutPrescriptionBuilder({
                     <Reorder.Item
                       key={block.blockKey}
                       value={block}
+                      layout="position"
+                      transition={{
+                        layout: {
+                          type: "spring",
+                          stiffness: 450,
+                          damping: 35,
+                        },
+                      }}
                       ref={(node: HTMLElement | null) => {
                         if (node) {
                           blockItemElementRefs.current.set(
@@ -1514,6 +1847,7 @@ export function WorkoutPrescriptionBuilder({
                         handleItemPointerDownCapture(block.blockKey, event)
                       }
                       drag="y"
+                      dragListener={draggingInternalExerciseId === null}
                       dragDirectionLock
                       dragElastic={0}
                       dragMomentum={false}
@@ -1530,626 +1864,520 @@ export function WorkoutPrescriptionBuilder({
                         )
                       }
                       onDragEnd={handleBlockDragEnd}
-                      className="relative select-none"
+                      className={cn(
+                        "relative select-none rounded-2xl",
+                        isBeingDragged &&
+                          "ring-2 ring-gold/70 shadow-2xl z-40"
+                      )}
                     >
-                    {isSuperset ? (
-                      /* GROUPED BIOMECHANICAL BLOCK OR INTERVAL BLOCK GLASSCARD */
-                      <div
-                        ref={(node) => {
-                          if (node) {
-                            supersetContainerRefs.current.set(
-                              block.blockKey,
-                              node
-                            );
-                          } else {
-                            supersetContainerRefs.current.delete(
-                              block.blockKey
-                            );
-                          }
-                        }}
-                      >
-                        <GlassCard
-                          variant="gold-accent"
-                          padding="sm"
-                          className={cn(
-                            "space-y-3 transition-all duration-150",
-                            isDropTarget
-                              ? "border-gold bg-gold/10 ring-2 ring-gold/60 shadow-gold-md"
-                              : selectedBlockKey === block.blockKey
-                                ? "border-gold bg-zinc-900/95 ring-1 ring-gold/50 shadow-gold-sm"
-                                : "border-gold/55 bg-zinc-900/85 shadow-gold-sm"
-                          )}
+                      {isSuperset ? (
+                        /* GROUPED BIOMECHANICAL BLOCK OR INTERVAL BLOCK GLASSCARD */
+                        <div
+                          ref={(node) => {
+                            if (node) {
+                              supersetContainerRefs.current.set(
+                                block.blockKey,
+                                node
+                              );
+                            } else {
+                              supersetContainerRefs.current.delete(
+                                block.blockKey
+                              );
+                            }
+                          }}
                         >
-                          {/* Superset / Interval GlassCard Clean Container Header */}
-                          <div
-                            onClick={() => {
-                              if (isIntervalBlock) {
-                                setSelectedBlockKey(block.blockKey);
-                              }
-                            }}
+                          <GlassCard
+                            variant="gold-accent"
+                            padding="sm"
                             className={cn(
-                              "flex flex-wrap items-center justify-between gap-2 border-b border-gold/25 pb-2.5",
-                              isIntervalBlock && "cursor-pointer"
-                            )}
-                          >
-                            <div className="flex items-center gap-2.5">
-                              <div className="flex h-8 w-8 cursor-grab items-center justify-center rounded-lg border border-gold/50 bg-gold/15 text-gold active:cursor-grabbing">
-                                <GripVertical className="h-4 w-4" />
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="inline-flex items-center gap-1.5 rounded-md bg-gold px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wider text-zinc-950 shadow-gold-sm">
-                                  {isIntervalBlock ? (
-                                    <Timer className="h-3.5 w-3.5 stroke-[2.5]" />
-                                  ) : (
-                                    <Link2 className="h-3.5 w-3.5 stroke-[2.5]" />
-                                  )}
-                                  {block.kindLabel}
-                                </span>
-                                <span className="rounded-md border border-gold/30 bg-zinc-950/90 px-2 py-0.5 text-[11px] font-bold text-gold">
-                                  Bloco #{block.blockNumber} ({block.items.length}{" "}
-                                  {block.items.length === 1
-                                    ? "exercício"
-                                    : "exercícios"}
-                                  )
-                                </span>
-                                {isIntervalBlock ? (
-                                  <>
-                                    <span className="inline-flex items-center gap-1 rounded-md border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] font-bold text-gold">
-                                      <Repeat className="h-3 w-3" />
-                                      {block.workTime}s Ação / {block.restTime}s
-                                      Pausa • {block.rounds} Rounds
-                                    </span>
-                                    <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700/90 bg-zinc-950/90 px-2 py-0.5 text-[11px] font-bold text-zinc-200">
-                                      <Timer className="h-3 w-3 text-gold" />
-                                      Tempo Total Estimado:{" "}
-                                      <strong className="text-gold">
-                                        {formatDurationMmSs(
-                                          block.estimatedTotalSeconds
-                                        )}
-                                      </strong>
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span className="text-[11px] font-medium text-zinc-400">
-                                    Descanso final: {block.restSecondsAtEnd}s
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2">
-                              {isIntervalBlock ? (
-                                <button
-                                  type="button"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    setSelectedBlockKey(block.blockKey);
-                                  }}
-                                  className={cn(
-                                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors",
-                                    selectedBlockKey === block.blockKey
-                                      ? "border-gold bg-gold text-zinc-950"
-                                      : "border-gold/40 bg-zinc-950/90 text-gold hover:bg-gold hover:text-zinc-950"
-                                  )}
-                                >
-                                  <SlidersHorizontal className="h-3 w-3" />
-                                  <span>Configurar no Inspetor</span>
-                                </button>
-                              ) : null}
-
-                              {block.items.length > 0 ? (
-                                <button
-                                  type="button"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    handleToggleBlockInterval(block.blockKey);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 rounded-lg border border-gold/40 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
-                                >
-                                  <Timer className="h-3 w-3" />
-                                  <span>
-                                    {isIntervalBlock
-                                      ? "Voltar p/ Bloco de Força"
-                                      : "Converter em Intervalado"}
-                                  </span>
-                                </button>
-                              ) : null}
-
-                              <button
-                                type="button"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  handleUngroupBlock(block.supersetId);
-                                }}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold"
-                              >
-                                <Unlink className="h-3 w-3 text-gold" />
-                                <span>
-                                  {block.items.length === 0
-                                    ? "Remover Container"
-                                    : "Desagrupar Bloco"}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Linked Exercises Spine inside the Block Container */}
-                          {block.items.length === 0 ? (
-                            <div
-                              onClick={() => setSelectedBlockKey(block.blockKey)}
-                              className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-gold/35 bg-zinc-950/60 px-4 py-4 text-center transition-colors hover:border-gold/60"
-                            >
-                              <p className="text-xs font-semibold text-zinc-200">
-                                Container de Bloco Intervalado Vazio
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-zinc-400">
-                                Adicione exercícios abaixo (digite e dê Enter) ou
-                                arraste exercícios da lista para calcular o tempo
-                                total automaticamente.
-                              </p>
-                            </div>
-                          ) : (
-                            <div className="relative ml-3 border-l-2 border-gold/60 pl-4 space-y-2.5">
-                              {block.items.map((annotated) => {
-                                const {
-                                  exercise,
-                                  displayCode,
-                                  subIndex,
-                                  isLastInBlock,
-                                } = annotated;
-                                const isFocused =
-                                  selectedBlockKey === null &&
-                                  selectedExercise?.id === exercise.id;
-
-                                return (
-                                  <div
-                                    key={exercise.id}
-                                    onClick={() => {
-                                      setSelectedBlockKey(null);
-                                      setSelectedExerciseId(exercise.id);
-                                    }}
-                                    className={cn(
-                                      "relative flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition-all",
-                                      isFocused
-                                        ? "border-gold bg-zinc-950 shadow-gold-sm"
-                                        : "border-zinc-800/90 bg-zinc-950/75 hover:border-zinc-700"
-                                    )}
-                                  >
-                                    {/* Horizontal Gold Node Connector to Spine */}
-                                    <span
-                                      aria-hidden="true"
-                                      className="absolute -left-4 top-1/2 h-0.5 w-4 -translate-y-1/2 bg-gold/60"
-                                    />
-
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex flex-wrap items-center gap-2">
-                                        <span className="rounded-md border border-gold/50 bg-gold/20 px-2 py-0.5 text-xs font-bold text-gold">
-                                          {displayCode}
-                                        </span>
-                                        <p className="truncate text-sm font-bold text-zinc-100">
-                                          {exercise.name}
-                                        </p>
-                                      </div>
-
-                                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-                                        <span>{exercise.muscleGroup}</span>
-                                        <span>•</span>
-                                        {isIntervalBlock ? (
-                                          <span className="font-semibold text-gold">
-                                            {block.workTime}s Ação /{" "}
-                                            {block.restTime}s Pausa •{" "}
-                                            {block.rounds} Rounds
-                                          </span>
-                                        ) : (
-                                          <>
-                                            <span className="font-semibold text-zinc-200">
-                                              {exercise.sets} séries x{" "}
-                                              {exercise.reps}
-                                            </span>
-                                            <span>•</span>
-                                            {isLastInBlock ? (
-                                              <span className="font-semibold text-gold">
-                                                Descanso do Bloco:{" "}
-                                                {exercise.restSeconds}s
-                                              </span>
-                                            ) : (
-                                              <span className="inline-flex items-center gap-1 text-gold/90">
-                                                <Zap className="h-3 w-3" />
-                                                Transição imediata (0s)
-                                              </span>
-                                            )}
-                                          </>
-                                        )}
-                                      </div>
-                                    </div>
-
-                                    <div className="flex shrink-0 items-center gap-1.5">
-                                      <div className="mr-1.5 text-right">
-                                        <p className="text-sm font-bold text-gold">
-                                          {exercise.loadKg} kg
-                                        </p>
-                                        {!isIntervalBlock ? (
-                                          <p className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                            RPE {exercise.rpeTarget}
-                                          </p>
-                                        ) : null}
-                                      </div>
-
-                                      {/* Internal Swap Up / Down within the Block */}
-                                      <div className="flex flex-col gap-1">
-                                        <button
-                                          type="button"
-                                          disabled={subIndex === 0}
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            handleSwapInsideBlock(
-                                              block.blockKey,
-                                              subIndex,
-                                              subIndex - 1
-                                            );
-                                          }}
-                                          aria-label="Mover para cima no bloco"
-                                          className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
-                                        >
-                                          <ArrowUp className="h-3 w-3" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={isLastInBlock}
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            handleSwapInsideBlock(
-                                              block.blockKey,
-                                              subIndex,
-                                              subIndex + 1
-                                            );
-                                          }}
-                                          aria-label="Mover para baixo no bloco"
-                                          className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
-                                        >
-                                          <ArrowDown className="h-3 w-3" />
-                                        </button>
-                                      </div>
-
-                                      {/* Detach single exercise from block */}
-                                      <button
-                                        type="button"
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleDetachExercise(exercise.id);
-                                        }}
-                                        title="Soltar exercício deste bloco"
-                                        aria-label="Soltar exercício deste bloco"
-                                        className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
-                                      >
-                                        <Unlink className="h-3.5 w-3.5" />
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          void handleRemoveExercise(exercise.id);
-                                        }}
-                                        title="Remover exercício"
-                                        aria-label="Remover exercício"
-                                        className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                      </button>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          {/* Criação Inline (Adição Rápida) inside Interval Block */}
-                          {isIntervalBlock ? (
-                            <div
-                              onClick={(event) => event.stopPropagation()}
-                              className="flex items-center gap-2 pt-1"
-                            >
-                              <input
-                                type="text"
-                                value={
-                                  inlineExerciseInputs[block.blockKey] ?? ""
-                                }
-                                onChange={(e) =>
-                                  setInlineExerciseInputs((prev) => ({
-                                    ...prev,
-                                    [block.blockKey]: e.target.value,
-                                  }))
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    e.preventDefault();
-                                    void handleInlineAddExerciseToIntervalBlock(
-                                      block,
-                                      inlineExerciseInputs[block.blockKey] ?? ""
-                                    );
-                                  }
-                                }}
-                                placeholder="Adição rápida: digite o exercício (ex: Flexão) e dê Enter..."
-                                className="h-9 flex-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold/30"
-                              />
-                              <GoldButton
-                                type="button"
-                                variant="secondary"
-                                disabled={
-                                  !(
-                                    inlineExerciseInputs[block.blockKey] ?? ""
-                                  ).trim()
-                                }
-                                onClick={() =>
-                                  void handleInlineAddExerciseToIntervalBlock(
-                                    block,
-                                    inlineExerciseInputs[block.blockKey] ?? ""
-                                  )
-                                }
-                                icon={<Plus className="h-3.5 w-3.5 text-gold" />}
-                                className="h-9 shrink-0 px-3 text-xs"
-                              >
-                                Injetar
-                              </GoldButton>
-                            </div>
-                          ) : null}
-
-                          {/* Drop Zone Footer inside existing Superset / Interval Block */}
-                          <div
-                            ref={(node) => {
-                              if (node) {
-                                blockDropZoneRefs.current.set(
-                                  block.blockKey,
-                                  node
-                                );
-                              } else {
-                                blockDropZoneRefs.current.delete(
-                                  block.blockKey
-                                );
-                              }
-                            }}
-                            className={cn(
-                              "flex items-center justify-center gap-2 rounded-xl border border-dashed px-3 py-2 text-xs font-semibold transition-all",
-                              isDropTarget
-                                ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
-                                : draggingLooseExerciseId
-                                  ? "border-gold/60 bg-gold/10 text-gold"
-                                  : "border-zinc-800/80 bg-zinc-950/50 text-zinc-500"
-                            )}
-                          >
-                            <Layers className="h-3.5 w-3.5" />
-                            <span>
-                              {isDropTarget
-                                ? `Solte agora para injetar no Bloco #${block.blockNumber} -> ${nextKindLabelIfAttached}`
-                                : `Arraste qualquer exercício solto para este bloco para expandir para ${nextKindLabelIfAttached}`}
-                            </span>
-                          </div>
-                        </GlassCard>
-                      </div>
-                    ) : (
-                      /* SINGLE LOOSE EXERCISE BLOCK (#1, #2...) */
-                      (() => {
-                        const singleItem = block.items[0];
-                        const exercise = singleItem.exercise;
-                        const isFocused =
-                          selectedBlockKey === null &&
-                          selectedExercise?.id === exercise.id;
-                        const isDraggingSelf =
-                          draggingLooseExerciseId === exercise.id;
-                        const isMenuOpen = openMenuExerciseId === exercise.id;
-                        const otherBlocks = blocks.filter(
-                          (b) => b.blockKey !== block.blockKey
-                        );
-
-                        return (
-                          <div
-                            onClick={() => {
-                              setSelectedBlockKey(null);
-                              setSelectedExerciseId(exercise.id);
-                            }}
-                            className={cn(
-                              "group relative rounded-2xl border p-3.5 transition-all",
+                              "space-y-3 transition-all duration-150",
                               isDropTarget
                                 ? "border-gold bg-gold/10 ring-2 ring-gold/60 shadow-gold-md"
-                                : isFocused
-                                  ? "border-gold/70 bg-zinc-900/95 shadow-gold-sm"
-                                  : "border-zinc-800/80 bg-zinc-950/75 hover:border-zinc-700"
+                                : selectedBlockKey === block.blockKey
+                                  ? "border-gold bg-zinc-900/95 ring-1 ring-gold/50 shadow-gold-sm"
+                                  : "border-gold/55 bg-zinc-900/85 shadow-gold-sm"
                             )}
                           >
-                            <div className="flex cursor-grab items-center justify-between gap-3 active:cursor-grabbing">
-                              <div className="flex min-w-0 items-center gap-3">
-                                <div
-                                  className={cn(
-                                    "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors",
-                                    isFocused
-                                      ? "border-gold/50 bg-gold/15 text-gold"
-                                      : "border-zinc-800 bg-zinc-900 text-zinc-500 group-hover:border-gold/40 group-hover:text-gold"
-                                  )}
-                                >
+                            {/* Superset / Interval GlassCard Collapsible Container Header */}
+                            <div
+                              onClick={() => {
+                                toggleBlockCollapsed(block.blockKey);
+                                if (isIntervalBlock) {
+                                  setSelectedBlockKey(block.blockKey);
+                                }
+                              }}
+                              className={cn(
+                                "flex cursor-pointer flex-wrap items-center justify-between gap-2",
+                                (!isCollapsed ||
+                                  Boolean(draggingLooseExerciseId)) &&
+                                  "border-b border-gold/25 pb-2.5"
+                              )}
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <div className="flex h-8 w-8 shrink-0 cursor-grab items-center justify-center rounded-lg border border-gold/50 bg-gold/15 text-gold active:cursor-grabbing">
                                   <GripVertical className="h-4 w-4" />
                                 </div>
-
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span className="rounded-md bg-gold/15 px-2 py-0.5 text-xs font-bold text-gold">
-                                      {singleItem.displayCode}
+                                <span
+                                  aria-hidden="true"
+                                  title={
+                                    isCollapsed
+                                      ? "Expandir bloco"
+                                      : "Recolher bloco"
+                                  }
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-gold/35 bg-zinc-950/90 text-gold transition-colors hover:bg-gold/15"
+                                >
+                                  {isCollapsed ? (
+                                    <ChevronRight className="h-4 w-4" />
+                                  ) : (
+                                    <ChevronDown className="h-4 w-4" />
+                                  )}
+                                </span>
+                                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                  <span className="inline-flex items-center gap-1.5 rounded-md bg-gold px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wider text-zinc-950 shadow-gold-sm">
+                                    {isIntervalBlock ? (
+                                      <Timer className="h-3.5 w-3.5 stroke-[2.5]" />
+                                    ) : (
+                                      <Link2 className="h-3.5 w-3.5 stroke-[2.5]" />
+                                    )}
+                                    {block.kindLabel}
+                                  </span>
+                                  <span className="rounded-md border border-gold/30 bg-zinc-950/90 px-2 py-0.5 text-[11px] font-bold text-gold">
+                                    Bloco #{block.blockNumber} (
+                                    {block.items.length}{" "}
+                                    {block.items.length === 1
+                                      ? "exercício"
+                                      : "exercícios"}
+                                    )
+                                  </span>
+                                  {isIntervalBlock ? (
+                                    <>
+                                      <span className="inline-flex items-center gap-1 rounded-md border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] font-bold text-gold">
+                                        <Repeat className="h-3 w-3" />
+                                        {block.workTime}s Ação /{" "}
+                                        {block.restTime}s Pausa •{" "}
+                                        {block.rounds} Rounds
+                                      </span>
+                                      <span className="inline-flex items-center gap-1 rounded-md border border-zinc-700/90 bg-zinc-950/90 px-2 py-0.5 text-[11px] font-bold text-zinc-200">
+                                        <Timer className="h-3 w-3 text-gold" />
+                                        Tempo Total Estimado:{" "}
+                                        <strong className="text-gold">
+                                          {formatDurationMmSs(
+                                            block.estimatedTotalSeconds
+                                          )}
+                                        </strong>
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="text-[11px] font-medium text-zinc-400">
+                                      Descanso final: {block.restSecondsAtEnd}s
                                     </span>
-                                    <p className="truncate text-sm font-bold text-zinc-100">
-                                      {exercise.name}
-                                    </p>
-                                  </div>
-
-                                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-                                    <span>{exercise.muscleGroup}</span>
-                                    <span>•</span>
-                                    <span className="font-medium text-zinc-200">
-                                      {exercise.sets} séries x {exercise.reps}
+                                  )}
+                                  {isCollapsed && block.items.length > 0 ? (
+                                    <span className="max-w-xs truncate rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[11px] text-zinc-300">
+                                      {block.items
+                                        .map((i) => i.exercise.name)
+                                        .join(" + ")}
                                     </span>
-                                    <span>•</span>
-                                    <span>Descanso {exercise.restSeconds}s</span>
-                                  </div>
+                                  ) : null}
                                 </div>
                               </div>
 
-                              <div className="flex shrink-0 items-center gap-2">
-                                <div className="text-right">
-                                  <p className="text-sm font-bold text-gold">
-                                    {exercise.loadKg} kg
-                                  </p>
-                                  <p className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                    RPE {exercise.rpeTarget}
-                                  </p>
-                                </div>
-
-                                {/* Convert Single Exercise into Interval Block (Tabata / Circuito) */}
-                                <button
-                                  type="button"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    handleToggleBlockInterval(block.blockKey);
-                                  }}
-                                  title="Converter em Bloco Intervalado (Tabata / Circuito)"
-                                  aria-label="Converter em Bloco Intervalado"
-                                  className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
-                                >
-                                  <Timer className="h-3.5 w-3.5" />
-                                </button>
-
-                                {/* Accessibility Fallback: 3-Dots Quick Menu ("Mover para Bloco existente...") */}
-                                <div className="relative">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {isIntervalBlock ? (
                                   <button
                                     type="button"
                                     onClick={(event) => {
                                       event.stopPropagation();
-                                      setOpenMenuExerciseId((prev) =>
-                                        prev === exercise.id
-                                          ? null
-                                          : exercise.id
-                                      );
+                                      setSelectedBlockKey(block.blockKey);
                                     }}
-                                    title="Opções de agrupamento (Mover para Bloco existente...)"
-                                    aria-label="Opções de agrupamento"
-                                    aria-expanded={isMenuOpen}
                                     className={cn(
-                                      "flex h-8 w-8 items-center justify-center rounded-xl border transition-colors",
-                                      isMenuOpen
+                                      "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors",
+                                      selectedBlockKey === block.blockKey
                                         ? "border-gold bg-gold text-zinc-950"
-                                        : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/50 hover:text-gold"
+                                        : "border-gold/40 bg-zinc-950/90 text-gold hover:bg-gold hover:text-zinc-950"
                                     )}
                                   >
-                                    <MoreVertical className="h-4 w-4" />
+                                    <SlidersHorizontal className="h-3 w-3" />
+                                    <span>Configurar no Inspetor</span>
                                   </button>
+                                ) : null}
 
-                                  <AnimatePresence>
-                                    {isMenuOpen ? (
-                                      <motion.div
-                                        initial={{
-                                          opacity: 0,
-                                          y: 4,
-                                          scale: 0.97,
-                                        }}
-                                        animate={{
-                                          opacity: 1,
-                                          y: 0,
-                                          scale: 1,
-                                        }}
-                                        exit={{
-                                          opacity: 0,
-                                          y: 4,
-                                          scale: 0.97,
-                                        }}
-                                        transition={{ duration: 0.14 }}
-                                        onClick={(event) =>
-                                          event.stopPropagation()
-                                        }
-                                        className="absolute right-0 top-10 z-50 w-72 rounded-2xl border border-gold/40 bg-zinc-950/95 p-2.5 shadow-2xl backdrop-blur-xl"
-                                      >
-                                        <div className="flex items-center gap-2 border-b border-zinc-800/90 px-2 pb-2 text-[11px] font-bold uppercase tracking-wider text-gold">
-                                          <Link2 className="h-3.5 w-3.5" />
-                                          <span>
-                                            Mover para Bloco existente...
-                                          </span>
-                                        </div>
-
-                                        {otherBlocks.length === 0 ? (
-                                          <p className="px-2 py-3 text-xs text-zinc-500">
-                                            Adicione mais exercícios à ficha
-                                            para criar ou anexar a um bloco.
-                                          </p>
-                                        ) : (
-                                          <div className="mt-1.5 max-h-56 space-y-1 overflow-y-auto">
-                                            {otherBlocks.map((targetBlock) => {
-                                              const resultingKindLabel =
-                                                getNextBlockKindLabel(
-                                                  targetBlock.items.length,
-                                                  targetBlock.blockType
-                                                );
-                                              const previewNames =
-                                                targetBlock.items.length > 0
-                                                  ? targetBlock.items
-                                                      .map(
-                                                        (i) => i.exercise.name
-                                                      )
-                                                      .join(" + ")
-                                                  : "Container vazio • Pronto para receber exercícios";
-
-                                              return (
-                                                <button
-                                                  key={targetBlock.blockKey}
-                                                  type="button"
-                                                  onClick={() =>
-                                                    handleAttachExerciseToBlock(
-                                                      exercise.id,
-                                                      targetBlock.blockKey
-                                                    )
-                                                  }
-                                                  className="flex w-full items-start justify-between gap-2 rounded-xl border border-transparent bg-zinc-900/70 px-2.5 py-2 text-left transition-all hover:border-gold/50 hover:bg-gold/10"
-                                                >
-                                                  <div className="min-w-0 flex-1">
-                                                    <div className="flex items-center gap-1.5">
-                                                      <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-gold" />
-                                                      <span className="text-xs font-bold text-zinc-100">
-                                                        Bloco #
-                                                        {
-                                                          targetBlock.blockNumber
-                                                        }
-                                                      </span>
-                                                      <span className="rounded bg-gold/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-gold">
-                                                        {resultingKindLabel}
-                                                      </span>
-                                                    </div>
-                                                    <p className="mt-0.5 truncate pl-5 text-[11px] text-zinc-400">
-                                                      {previewNames}
-                                                    </p>
-                                                  </div>
-                                                </button>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
-                                      </motion.div>
-                                    ) : null}
-                                  </AnimatePresence>
-                                </div>
+                                {block.items.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      handleToggleBlockInterval(block.blockKey);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-gold/40 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-gold transition-colors hover:bg-gold hover:text-zinc-950"
+                                  >
+                                    <Timer className="h-3 w-3" />
+                                    <span>
+                                      {isIntervalBlock
+                                        ? "Voltar p/ Bloco de Força"
+                                        : "Converter em Intervalado"}
+                                    </span>
+                                  </button>
+                                ) : null}
 
                                 <button
                                   type="button"
                                   onClick={(event) => {
                                     event.stopPropagation();
-                                    void handleRemoveExercise(exercise.id);
+                                    handleUngroupBlock(block.supersetId);
                                   }}
-                                  title="Remover exercício da ficha"
-                                  aria-label="Remover exercício da ficha"
-                                  className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold"
                                 >
-                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <Unlink className="h-3 w-3 text-gold" />
+                                  <span>
+                                    {block.items.length === 0
+                                      ? "Remover Container"
+                                      : "Desagrupar Bloco"}
+                                  </span>
                                 </button>
                               </div>
                             </div>
 
-                            {/* Active Drop Target Zone on Single Blocks when dragging another loose exercise */}
-                            {draggingLooseExerciseId && !isDraggingSelf ? (
+                            {/* Collapsible Body: Linked Exercises Spine & Inline Quick-Add */}
+                            {!isCollapsed ? (
+                              <>
+                                {block.items.length === 0 ? (
+                                  <div
+                                    onClick={() =>
+                                      setSelectedBlockKey(block.blockKey)
+                                    }
+                                    className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-gold/35 bg-zinc-950/60 px-4 py-4 text-center transition-colors hover:border-gold/60"
+                                  >
+                                    <p className="text-xs font-semibold text-zinc-200">
+                                      Container de Bloco Intervalado Vazio
+                                    </p>
+                                    <p className="mt-0.5 text-[11px] text-zinc-400">
+                                      Adicione exercícios abaixo (digite e dê
+                                      Enter) ou arraste exercícios da lista para
+                                      calcular o tempo total automaticamente.
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <div
+                                    ref={(node) => {
+                                      if (node) {
+                                        blockInternalSpineRefs.current.set(
+                                          block.blockKey,
+                                          node
+                                        );
+                                      } else {
+                                        blockInternalSpineRefs.current.delete(
+                                          block.blockKey
+                                        );
+                                      }
+                                    }}
+                                    className="relative ml-3 border-l-2 border-gold/60 pl-4 space-y-2.5"
+                                  >
+                                    {block.items.map((annotated) => {
+                                      const {
+                                        exercise,
+                                        displayCode,
+                                        subIndex,
+                                        isLastInBlock,
+                                      } = annotated;
+                                      const isFocused =
+                                        selectedBlockKey === null &&
+                                        selectedExercise?.id === exercise.id;
+                                      const isDraggingInternal =
+                                        draggingInternalExerciseId ===
+                                        exercise.id;
+                                      const internalMv =
+                                        getOrCreateInternalExerciseMotionValues(
+                                          exercise.id
+                                        );
+
+                                      return (
+                                        <motion.div
+                                          key={exercise.id}
+                                          layout="position"
+                                          transition={{
+                                            layout: {
+                                              type: "spring",
+                                              stiffness: 460,
+                                              damping: 35,
+                                            },
+                                          }}
+                                          ref={(node: HTMLDivElement | null) => {
+                                            if (node) {
+                                              internalExerciseElementRefs.current.set(
+                                                exercise.id,
+                                                node
+                                              );
+                                            } else {
+                                              internalExerciseElementRefs.current.delete(
+                                                exercise.id
+                                              );
+                                            }
+                                          }}
+                                          style={{
+                                            x: internalMv.x,
+                                            y: internalMv.y,
+                                            zIndex: isDraggingInternal ? 35 : 1,
+                                          }}
+                                          onPointerDownCapture={(
+                                            event: ReactPointerEvent<HTMLDivElement>
+                                          ) =>
+                                            handleInternalExercisePointerDownCapture(
+                                              block.blockKey,
+                                              exercise.id,
+                                              event
+                                            )
+                                          }
+                                          drag={
+                                            block.items.length > 1 ? "y" : false
+                                          }
+                                          dragDirectionLock
+                                          dragElastic={0}
+                                          dragMomentum={false}
+                                          dragSnapToOrigin
+                                          whileDrag={{
+                                            scale: 1.01,
+                                            zIndex: 35,
+                                          }}
+                                          onDragStart={(event, info) =>
+                                            handleInternalExerciseDragStart(
+                                              block.blockKey,
+                                              exercise.id,
+                                              event,
+                                              info
+                                            )
+                                          }
+                                          onDrag={(event, info) =>
+                                            handleInternalExerciseDrag(
+                                              block.blockKey,
+                                              exercise.id,
+                                              event,
+                                              info
+                                            )
+                                          }
+                                          onDragEnd={() =>
+                                            handleInternalExerciseDragEnd(
+                                              exercise.id
+                                            )
+                                          }
+                                          onClick={() => {
+                                            setSelectedBlockKey(null);
+                                            setSelectedExerciseId(exercise.id);
+                                          }}
+                                          className={cn(
+                                            "relative flex cursor-grab items-center justify-between gap-3 rounded-xl border p-3 transition-colors active:cursor-grabbing",
+                                            isDraggingInternal
+                                              ? "border-gold bg-zinc-950 ring-1 ring-gold/60 shadow-gold-md"
+                                              : isFocused
+                                                ? "border-gold bg-zinc-950 shadow-gold-sm"
+                                                : "border-zinc-800/90 bg-zinc-950/75 hover:border-zinc-700"
+                                          )}
+                                        >
+                                          {/* Horizontal Gold Node Connector to Spine */}
+                                          <span
+                                            aria-hidden="true"
+                                            className="absolute -left-4 top-1/2 h-0.5 w-4 -translate-y-1/2 bg-gold/60"
+                                          />
+
+                                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/90 text-gold/80">
+                                              <GripVertical className="h-3.5 w-3.5" />
+                                            </div>
+
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex flex-wrap items-center gap-2">
+                                                <span className="rounded-md border border-gold/50 bg-gold/20 px-2 py-0.5 text-xs font-bold text-gold">
+                                                  {displayCode}
+                                                </span>
+                                                <p className="truncate text-sm font-bold text-zinc-100">
+                                                  {exercise.name}
+                                                </p>
+                                              </div>
+
+                                              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                                                <span>
+                                                  {exercise.muscleGroup}
+                                                </span>
+                                                <span>•</span>
+                                                {isIntervalBlock ? (
+                                                  <span className="font-semibold text-gold">
+                                                    {block.workTime}s Ação /{" "}
+                                                    {block.restTime}s Pausa •{" "}
+                                                    {block.rounds} Rounds
+                                                  </span>
+                                                ) : (
+                                                  <>
+                                                    <span className="font-semibold text-zinc-200">
+                                                      {exercise.sets} séries x{" "}
+                                                      {exercise.reps}
+                                                    </span>
+                                                    <span>•</span>
+                                                    {isLastInBlock ? (
+                                                      <span className="font-semibold text-gold">
+                                                        Descanso do Bloco:{" "}
+                                                        {exercise.restSeconds}s
+                                                      </span>
+                                                    ) : (
+                                                      <span className="inline-flex items-center gap-1 text-gold/90">
+                                                        <Zap className="h-3 w-3" />
+                                                        Transição imediata (0s)
+                                                      </span>
+                                                    )}
+                                                  </>
+                                                )}
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          <div className="flex shrink-0 items-center gap-1.5">
+                                            <div className="mr-1.5 text-right">
+                                              <p className="text-sm font-bold text-gold">
+                                                {exercise.loadKg} kg
+                                              </p>
+                                              {!isIntervalBlock ? (
+                                                <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                                  RPE {exercise.rpeTarget}
+                                                </p>
+                                              ) : null}
+                                            </div>
+
+                                            {/* Internal Swap Up / Down within the Block */}
+                                            <div className="flex flex-col gap-1">
+                                              <button
+                                                type="button"
+                                                disabled={subIndex === 0}
+                                                onClick={(event) => {
+                                                  event.stopPropagation();
+                                                  handleSwapInsideBlock(
+                                                    block.blockKey,
+                                                    subIndex,
+                                                    subIndex - 1
+                                                  );
+                                                }}
+                                                aria-label="Mover para cima no bloco"
+                                                className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
+                                              >
+                                                <ArrowUp className="h-3 w-3" />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={isLastInBlock}
+                                                onClick={(event) => {
+                                                  event.stopPropagation();
+                                                  handleSwapInsideBlock(
+                                                    block.blockKey,
+                                                    subIndex,
+                                                    subIndex + 1
+                                                  );
+                                                }}
+                                                aria-label="Mover para baixo no bloco"
+                                                className="flex h-6 w-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-gold/40 hover:text-gold disabled:opacity-30"
+                                              >
+                                                <ArrowDown className="h-3 w-3" />
+                                              </button>
+                                            </div>
+
+                                            {/* Detach single exercise from block */}
+                                            <button
+                                              type="button"
+                                              onClick={(event) => {
+                                                event.stopPropagation();
+                                                handleDetachExercise(
+                                                  exercise.id
+                                                );
+                                              }}
+                                              title="Soltar exercício deste bloco"
+                                              aria-label="Soltar exercício deste bloco"
+                                              className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
+                                            >
+                                              <Unlink className="h-3.5 w-3.5" />
+                                            </button>
+
+                                            <button
+                                              type="button"
+                                              onClick={(event) => {
+                                                event.stopPropagation();
+                                                void handleRemoveExercise(
+                                                  exercise.id
+                                                );
+                                              }}
+                                              title="Remover exercício"
+                                              aria-label="Remover exercício"
+                                              className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
+                                        </motion.div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {/* Criação Inline (Adição Rápida) inside Interval Block */}
+                                {isIntervalBlock ? (
+                                  <div
+                                    onClick={(event) => event.stopPropagation()}
+                                    className="flex items-center gap-2 pt-1"
+                                  >
+                                    <input
+                                      type="text"
+                                      value={
+                                        inlineExerciseInputs[block.blockKey] ??
+                                        ""
+                                      }
+                                      onChange={(e) =>
+                                        setInlineExerciseInputs((prev) => ({
+                                          ...prev,
+                                          [block.blockKey]: e.target.value,
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          void handleInlineAddExerciseToIntervalBlock(
+                                            block,
+                                            inlineExerciseInputs[
+                                              block.blockKey
+                                            ] ?? ""
+                                          );
+                                        }
+                                      }}
+                                      placeholder="Adição rápida: digite o exercício (ex: Flexão) e dê Enter..."
+                                      className="h-9 flex-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-gold focus:outline-none focus:ring-1 focus:ring-gold/30"
+                                    />
+                                    <GoldButton
+                                      type="button"
+                                      variant="secondary"
+                                      disabled={
+                                        !(
+                                          inlineExerciseInputs[
+                                            block.blockKey
+                                          ] ?? ""
+                                        ).trim()
+                                      }
+                                      onClick={() =>
+                                        void handleInlineAddExerciseToIntervalBlock(
+                                          block,
+                                          inlineExerciseInputs[
+                                            block.blockKey
+                                          ] ?? ""
+                                        )
+                                      }
+                                      icon={
+                                        <Plus className="h-3.5 w-3.5 text-gold" />
+                                      }
+                                      className="h-9 shrink-0 px-3 text-xs"
+                                    >
+                                      Injetar
+                                    </GoldButton>
+                                  </div>
+                                ) : null}
+                              </>
+                            ) : null}
+
+                            {/* Drop Zone Footer inside existing Superset / Interval Block */}
+                            {!isCollapsed || Boolean(draggingLooseExerciseId) ? (
                               <div
                                 ref={(node) => {
                                   if (node) {
@@ -2164,25 +2392,304 @@ export function WorkoutPrescriptionBuilder({
                                   }
                                 }}
                                 className={cn(
-                                  "mt-2.5 flex items-center justify-center gap-2 rounded-xl border border-dashed px-3 py-2 text-xs font-semibold transition-all",
+                                  "flex items-center justify-center gap-2 rounded-xl border border-dashed px-3 py-2 text-xs font-semibold transition-all",
                                   isDropTarget
                                     ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
-                                    : "border-gold/50 bg-gold/10 text-gold"
+                                    : draggingLooseExerciseId
+                                      ? "border-gold/60 bg-gold/10 text-gold"
+                                      : "border-zinc-800/80 bg-zinc-950/50 text-zinc-500"
                                 )}
                               >
-                                <Link2 className="h-3.5 w-3.5" />
+                                <Layers className="h-3.5 w-3.5" />
                                 <span>
                                   {isDropTarget
-                                    ? `Solte agora para agrupar no Bloco #${block.blockNumber} (BI-SET)`
-                                    : `Solte aqui para agrupar com Bloco #${block.blockNumber} em BI-SET`}
+                                    ? `Solte agora para injetar no Bloco #${block.blockNumber} -> ${nextKindLabelIfAttached}`
+                                    : `Arraste qualquer exercício solto para esta zona tracejada para expandir para ${nextKindLabelIfAttached}`}
                                 </span>
                               </div>
                             ) : null}
-                          </div>
-                        );
-                      })()
-                    )}
-                  </Reorder.Item>
+                          </GlassCard>
+                        </div>
+                      ) : (
+                        /* SINGLE LOOSE EXERCISE BLOCK (#1, #2...) - Collapsible & Sortable */
+                        (() => {
+                          const singleItem = block.items[0];
+                          const exercise = singleItem.exercise;
+                          const isFocused =
+                            selectedBlockKey === null &&
+                            selectedExercise?.id === exercise.id;
+                          const isDraggingSelf =
+                            draggingLooseExerciseId === exercise.id;
+                          const isMenuOpen = openMenuExerciseId === exercise.id;
+                          const otherBlocks = blocks.filter(
+                            (b) => b.blockKey !== block.blockKey
+                          );
+
+                          return (
+                            <div
+                              onClick={() => {
+                                toggleBlockCollapsed(block.blockKey);
+                                setSelectedBlockKey(null);
+                                setSelectedExerciseId(exercise.id);
+                              }}
+                              className={cn(
+                                "group relative rounded-2xl border p-3.5 transition-all",
+                                isDropTarget
+                                  ? "border-gold bg-gold/10 ring-2 ring-gold/60 shadow-gold-md"
+                                  : isFocused
+                                    ? "border-gold/70 bg-zinc-900/95 shadow-gold-sm"
+                                    : "border-zinc-800/80 bg-zinc-950/75 hover:border-zinc-700"
+                              )}
+                            >
+                              <div className="flex cursor-grab items-center justify-between gap-3 active:cursor-grabbing">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div
+                                    className={cn(
+                                      "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors",
+                                      isFocused
+                                        ? "border-gold/50 bg-gold/15 text-gold"
+                                        : "border-zinc-800 bg-zinc-900 text-zinc-500 group-hover:border-gold/40 group-hover:text-gold"
+                                    )}
+                                  >
+                                    <GripVertical className="h-4 w-4" />
+                                  </div>
+
+                                  <span
+                                    aria-hidden="true"
+                                    title={
+                                      isCollapsed
+                                        ? "Expandir detalhes do bloco"
+                                        : "Recolher detalhes do bloco"
+                                    }
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/90 text-gold transition-colors group-hover:border-gold/40"
+                                  >
+                                    {isCollapsed ? (
+                                      <ChevronRight className="h-4 w-4" />
+                                    ) : (
+                                      <ChevronDown className="h-4 w-4" />
+                                    )}
+                                  </span>
+
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <span className="rounded-md bg-gold/15 px-2 py-0.5 text-xs font-bold text-gold">
+                                        {singleItem.displayCode}
+                                      </span>
+                                      <p className="truncate text-sm font-bold text-zinc-100">
+                                        {exercise.name}
+                                      </p>
+                                    </div>
+
+                                    {!isCollapsed ? (
+                                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                                        <span>{exercise.muscleGroup}</span>
+                                        <span>•</span>
+                                        <span className="font-medium text-zinc-200">
+                                          {exercise.sets} séries x{" "}
+                                          {exercise.reps}
+                                        </span>
+                                        <span>•</span>
+                                        <span>
+                                          Descanso {exercise.restSeconds}s
+                                        </span>
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <div className="text-right">
+                                    <p className="text-sm font-bold text-gold">
+                                      {exercise.loadKg} kg
+                                    </p>
+                                    {!isCollapsed ? (
+                                      <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                        RPE {exercise.rpeTarget}
+                                      </p>
+                                    ) : null}
+                                  </div>
+
+                                  {/* Convert Single Exercise into Interval Block (Tabata / Circuito) */}
+                                  <button
+                                    type="button"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      handleToggleBlockInterval(block.blockKey);
+                                    }}
+                                    title="Converter em Bloco Intervalado (Tabata / Circuito)"
+                                    aria-label="Converter em Bloco Intervalado"
+                                    className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-400 transition-colors hover:border-gold/50 hover:text-gold"
+                                  >
+                                    <Timer className="h-3.5 w-3.5" />
+                                  </button>
+
+                                  {/* Accessibility Fallback: 3-Dots Quick Menu ("Mover para Bloco existente...") */}
+                                  <div className="relative">
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        setOpenMenuExerciseId((prev) =>
+                                          prev === exercise.id
+                                            ? null
+                                            : exercise.id
+                                        );
+                                      }}
+                                      title="Opções de agrupamento (Mover para Bloco existente...)"
+                                      aria-label="Opções de agrupamento"
+                                      aria-expanded={isMenuOpen}
+                                      className={cn(
+                                        "flex h-8 w-8 items-center justify-center rounded-xl border transition-colors",
+                                        isMenuOpen
+                                          ? "border-gold bg-gold text-zinc-950"
+                                          : "border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-gold/50 hover:text-gold"
+                                      )}
+                                    >
+                                      <MoreVertical className="h-4 w-4" />
+                                    </button>
+
+                                    <AnimatePresence>
+                                      {isMenuOpen ? (
+                                        <motion.div
+                                          initial={{
+                                            opacity: 0,
+                                            y: 4,
+                                            scale: 0.97,
+                                          }}
+                                          animate={{
+                                            opacity: 1,
+                                            y: 0,
+                                            scale: 1,
+                                          }}
+                                          exit={{
+                                            opacity: 0,
+                                            y: 4,
+                                            scale: 0.97,
+                                          }}
+                                          transition={{ duration: 0.14 }}
+                                          onClick={(event) =>
+                                            event.stopPropagation()
+                                          }
+                                          className="absolute right-0 top-10 z-50 w-72 rounded-2xl border border-gold/40 bg-zinc-950/95 p-2.5 shadow-2xl backdrop-blur-xl"
+                                        >
+                                          <div className="flex items-center gap-2 border-b border-zinc-800/90 px-2 pb-2 text-[11px] font-bold uppercase tracking-wider text-gold">
+                                            <Link2 className="h-3.5 w-3.5" />
+                                            <span>
+                                              Mover para Bloco existente...
+                                            </span>
+                                          </div>
+
+                                          {otherBlocks.length === 0 ? (
+                                            <p className="px-2 py-3 text-xs text-zinc-500">
+                                              Adicione mais exercícios à ficha
+                                              para criar ou anexar a um bloco.
+                                            </p>
+                                          ) : (
+                                            <div className="mt-1.5 max-h-56 space-y-1 overflow-y-auto">
+                                              {otherBlocks.map((targetBlock) => {
+                                                const resultingKindLabel =
+                                                  getNextBlockKindLabel(
+                                                    targetBlock.items.length,
+                                                    targetBlock.blockType
+                                                  );
+                                                const previewNames =
+                                                  targetBlock.items.length > 0
+                                                    ? targetBlock.items
+                                                        .map(
+                                                          (i) => i.exercise.name
+                                                        )
+                                                        .join(" + ")
+                                                    : "Container vazio • Pronto para receber exercícios";
+
+                                                return (
+                                                  <button
+                                                    key={targetBlock.blockKey}
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleAttachExerciseToBlock(
+                                                        exercise.id,
+                                                        targetBlock.blockKey
+                                                      )
+                                                    }
+                                                    className="flex w-full items-start justify-between gap-2 rounded-xl border border-transparent bg-zinc-900/70 px-2.5 py-2 text-left transition-all hover:border-gold/50 hover:bg-gold/10"
+                                                  >
+                                                    <div className="min-w-0 flex-1">
+                                                      <div className="flex items-center gap-1.5">
+                                                        <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-gold" />
+                                                        <span className="text-xs font-bold text-zinc-100">
+                                                          Bloco #
+                                                          {
+                                                            targetBlock.blockNumber
+                                                          }
+                                                        </span>
+                                                        <span className="rounded bg-gold/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-gold">
+                                                          {resultingKindLabel}
+                                                        </span>
+                                                      </div>
+                                                      <p className="mt-0.5 truncate pl-5 text-[11px] text-zinc-400">
+                                                        {previewNames}
+                                                      </p>
+                                                    </div>
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                        </motion.div>
+                                      ) : null}
+                                    </AnimatePresence>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      void handleRemoveExercise(exercise.id);
+                                    }}
+                                    title="Remover exercício da ficha"
+                                    aria-label="Remover exercício da ficha"
+                                    className="flex h-8 w-8 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/90 text-zinc-500 transition-colors hover:border-red-900/60 hover:text-red-400"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Active Drop Target Zone on Single Blocks when dragging another loose exercise */}
+                              {draggingLooseExerciseId && !isDraggingSelf ? (
+                                <div
+                                  ref={(node) => {
+                                    if (node) {
+                                      blockDropZoneRefs.current.set(
+                                        block.blockKey,
+                                        node
+                                      );
+                                    } else {
+                                      blockDropZoneRefs.current.delete(
+                                        block.blockKey
+                                      );
+                                    }
+                                  }}
+                                  className={cn(
+                                    "mt-2.5 flex items-center justify-center gap-2 rounded-xl border border-dashed px-3 py-2 text-xs font-semibold transition-all",
+                                    isDropTarget
+                                      ? "border-gold bg-gold text-zinc-950 shadow-gold-sm"
+                                      : "border-gold/50 bg-gold/10 text-gold"
+                                  )}
+                                >
+                                  <Link2 className="h-3.5 w-3.5" />
+                                  <span>
+                                    {isDropTarget
+                                      ? `Solte agora para agrupar no Bloco #${block.blockNumber} (BI-SET)`
+                                      : `Solte aqui para agrupar com Bloco #${block.blockNumber} em BI-SET`}
+                                  </span>
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })()
+                      )}
+                    </Reorder.Item>
                 );
               })}
               </Reorder.Group>
