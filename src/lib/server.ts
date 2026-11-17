@@ -132,6 +132,24 @@ export async function fetchAllAthletesServer(): Promise<{
 
   const trainerName = formatTrainerName(user);
 
+  const parseServerTags = (rawTags: unknown): string[] => {
+    if (Array.isArray(rawTags)) {
+      return rawTags.map((item) => String(item ?? "").trim()).filter(Boolean);
+    }
+    if (typeof rawTags === "string" && rawTags.trim().length > 0) {
+      const trimmed = rawTags.trim();
+      const unwrapped =
+        trimmed.startsWith("{") && trimmed.endsWith("}")
+          ? trimmed.slice(1, -1)
+          : trimmed;
+      return unwrapped
+        .split(",")
+        .map((item) => item.trim().replace(/^"|"$/g, ""))
+        .filter(Boolean);
+    }
+    return [];
+  };
+
   const mapServerRow = (row: Record<string, unknown>): AthleteRecord => ({
     id: String(row.id),
     trainer_id: String(row.trainer_id ?? user?.id ?? ""),
@@ -141,9 +159,7 @@ export async function fetchAllAthletesServer(): Promise<{
     created_at: String(row.created_at ?? new Date().toISOString()),
     telefone: row.telefone ? String(row.telefone) : null,
     objetivo: row.objetivo ? String(row.objetivo) : null,
-    tags: Array.isArray(row.tags)
-      ? row.tags.map((item) => String(item).trim()).filter(Boolean)
-      : [],
+    tags: parseServerTags(row.tags),
     observacoes_medicas: row.observacoes_medicas
       ? String(row.observacoes_medicas)
       : null,

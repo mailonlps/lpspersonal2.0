@@ -66,6 +66,20 @@ interface ToastNotification {
   undoAthleteId?: string;
 }
 
+type MobileInfoSheetState =
+  | {
+      type: "medical";
+      athleteName: string;
+      restriction: string;
+    }
+  | {
+      type: "tags";
+      athleteName: string;
+      hiddenTags: string[];
+      allTags: string[];
+    }
+  | null;
+
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "AL";
@@ -76,27 +90,34 @@ function getInitials(name: string): string {
 function MedicalAlertTooltip({
   text,
   placement = "top",
+  onTap,
 }: {
   text: string;
   placement?: "top" | "bottom";
+  onTap?: () => void;
 }) {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
       className="group/med relative inline-flex shrink-0"
     >
-      <span
-        tabIndex={0}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onTap?.();
+        }}
         aria-label={`Alerta médico: ${text}`}
-        className="inline-flex h-7 w-7 cursor-default items-center justify-center rounded-lg border border-red-500/40 bg-red-500/15 text-red-400 transition-colors hover:border-red-400 hover:bg-red-500/25 focus:outline-none focus:ring-2 focus:ring-red-500/40"
+        className="inline-flex h-8 w-8 cursor-default items-center justify-center rounded-lg border border-red-500/45 bg-red-500/15 text-red-400 transition-colors hover:border-red-400 hover:bg-red-500/25 active:scale-95 focus:outline-none focus:ring-2 focus:ring-red-500/40 md:h-7 md:w-7"
       >
-        <AlertTriangle className="h-3.5 w-3.5" />
-      </span>
+        <AlertTriangle className="h-4 w-4 md:h-3.5 md:w-3.5" />
+      </button>
 
+      {/* Desktop Hover Tooltip (touch devices use Tap -> Bottom Sheet) */}
       <div
         role="tooltip"
         className={cn(
-          "pointer-events-none absolute z-50 w-64 scale-95 rounded-xl border border-red-500/45 bg-zinc-950/95 p-3 text-left opacity-0 shadow-2xl backdrop-blur-xl transition-all duration-150 group-hover/med:scale-100 group-hover/med:opacity-100 group-focus-within/med:scale-100 group-focus-within/med:opacity-100",
+          "pointer-events-none absolute z-50 hidden w-64 scale-95 rounded-xl border border-red-500/45 bg-zinc-950/95 p-3 text-left opacity-0 shadow-2xl backdrop-blur-xl transition-all duration-150 md:block group-hover/med:scale-100 group-hover/med:opacity-100 group-focus-within/med:scale-100 group-focus-within/med:opacity-100",
           placement === "top"
             ? "bottom-full right-0 mb-2 origin-bottom-right"
             : "top-full left-0 mt-2 origin-top-left"
@@ -117,9 +138,11 @@ function MedicalAlertTooltip({
 function LimitedTagsRow({
   tags,
   placement = "top",
+  onOverflowTap,
 }: {
   tags?: string[];
   placement?: "top" | "bottom";
+  onOverflowTap?: (hiddenTags: string[], allTags: string[]) => void;
 }) {
   const list = tags ?? [];
   if (list.length === 0) {
@@ -137,7 +160,7 @@ function LimitedTagsRow({
       {visibleTags.map((tag) => (
         <span
           key={tag}
-          className="inline-flex max-w-[120px] truncate rounded-md border border-gold/30 bg-gold/10 px-2 py-0.5 text-[10px] font-semibold text-gold"
+          className="inline-flex max-w-[130px] truncate rounded-md border border-gold/30 bg-gold/10 px-2 py-0.5 text-[10px] font-semibold text-gold"
         >
           {tag}
         </span>
@@ -147,18 +170,23 @@ function LimitedTagsRow({
           onClick={(e) => e.stopPropagation()}
           className="group/tags relative inline-flex shrink-0"
         >
-          <span
-            tabIndex={0}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOverflowTap?.(hiddenTags, list);
+            }}
             aria-label={`Mais ${overflowCount} tags: ${hiddenTags.join(", ")}`}
-            className="inline-flex cursor-default items-center rounded-md border border-zinc-700/90 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold focus:outline-none focus:ring-2 focus:ring-gold/30"
+            className="inline-flex cursor-default items-center rounded-md border border-zinc-700/90 bg-zinc-900 px-2 py-0.5 text-[10px] font-bold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold active:scale-95 focus:outline-none focus:ring-2 focus:ring-gold/30"
           >
             +{overflowCount}
-          </span>
+          </button>
 
+          {/* Desktop Hover Tooltip (touch devices use Tap -> Bottom Sheet) */}
           <div
             role="tooltip"
             className={cn(
-              "pointer-events-none absolute left-0 z-50 w-52 scale-95 rounded-xl border border-gold/40 bg-zinc-950/95 p-2.5 text-left opacity-0 shadow-2xl backdrop-blur-xl transition-all duration-150 group-hover/tags:scale-100 group-hover/tags:opacity-100 group-focus-within/tags:scale-100 group-focus-within/tags:opacity-100",
+              "pointer-events-none absolute left-0 z-50 hidden w-52 scale-95 rounded-xl border border-gold/40 bg-zinc-950/95 p-2.5 text-left opacity-0 shadow-2xl backdrop-blur-xl transition-all duration-150 md:block group-hover/tags:scale-100 group-hover/tags:opacity-100 group-focus-within/tags:scale-100 group-focus-within/tags:opacity-100",
               placement === "top"
                 ? "bottom-full mb-2 origin-bottom-left"
                 : "top-full mt-2 origin-top-left"
@@ -213,6 +241,20 @@ export function AthletesCrmModule({
   const [isDeletingPermanent, setIsDeletingPermanent] =
     useState<boolean>(false);
   const [busyAthleteId, setBusyAthleteId] = useState<string | null>(null);
+  const [mobileInfoSheet, setMobileInfoSheet] =
+    useState<MobileInfoSheetState>(null);
+
+  useEffect(() => {
+    function handleSheetEscape(event: KeyboardEvent) {
+      if (event.key === "Escape" && mobileInfoSheet) {
+        setMobileInfoSheet(null);
+      }
+    }
+    if (mobileInfoSheet) {
+      window.addEventListener("keydown", handleSheetEscape);
+    }
+    return () => window.removeEventListener("keydown", handleSheetEscape);
+  }, [mobileInfoSheet]);
 
   // Toast with Undo
   const [toast, setToast] = useState<ToastNotification | null>(null);
@@ -260,11 +302,29 @@ export function AthletesCrmModule({
     }
   }
 
-  // Hydrate full list from Supabase on mount
+  // Hydrate full list from Supabase on mount (preserving SSR CRM fields if local fallback lacks them)
   const syncAthletes = useCallback(async () => {
     const remote = await fetchAllAthletesFromSupabase();
     if (remote.length > 0 || initialAthletes.length === 0) {
-      setAthletes(remote);
+      setAthletes((prev) => {
+        const prevById = new Map(prev.map((item) => [item.id, item]));
+        return remote.map((item) => {
+          const existing = prevById.get(item.id);
+          if (!existing) return item;
+          return {
+            ...item,
+            telefone: item.telefone ?? existing.telefone ?? null,
+            objetivo: item.objetivo ?? existing.objetivo ?? null,
+            tags:
+              item.tags && item.tags.length > 0
+                ? item.tags
+                : (existing.tags ?? []),
+            observacoes_medicas:
+              item.observacoes_medicas ?? existing.observacoes_medicas ?? null,
+            inativado_em: item.inativado_em ?? existing.inativado_em ?? null,
+          };
+        });
+      });
       const activeOnly = remote.filter((a) => a.status === "ativo");
       athleteSelection?.setAthletes(activeOnly);
       notifyAthletesUpdated(activeOnly.length);
@@ -567,7 +627,7 @@ export function AthletesCrmModule({
                   : "border-zinc-800/90 bg-zinc-900/60 backdrop-blur-xl hover:border-gold/45 hover:bg-zinc-900/85 hover:shadow-gold-sm"
               )}
             >
-              {/* Top Row: Avatar + Name + Medical Alert Tooltip */}
+              {/* Top Row: Avatar + Name + Status + Medical Alert (Hover Desktop / Tap Bottom Sheet Mobile) */}
               <div className="space-y-3.5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-3">
@@ -583,20 +643,45 @@ export function AthletesCrmModule({
                     </div>
 
                     <div className="min-w-0">
-                      <h3 className="truncate text-sm font-bold text-zinc-100 group-hover:text-gold transition-colors">
-                        {athlete.name}
-                      </h3>
+                      <div className="flex items-center gap-2">
+                        <h3 className="truncate text-sm font-bold text-zinc-100 group-hover:text-gold transition-colors">
+                          {athlete.name}
+                        </h3>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider",
+                            isInactive
+                              ? "border-zinc-700 bg-zinc-950 text-zinc-400"
+                              : "border-gold/35 bg-gold/10 text-gold"
+                          )}
+                        >
+                          {isInactive ? "Inativo" : "Ativo"}
+                        </span>
+                      </div>
                       <p className="mt-0.5 flex items-center gap-1 truncate text-xs text-zinc-400">
                         <Mail className="h-3 w-3 shrink-0 text-zinc-500" />
                         <span className="truncate">{athlete.email}</span>
                       </p>
+                      {athlete.telefone ? (
+                        <p className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-zinc-400">
+                          <Phone className="h-3 w-3 shrink-0 text-zinc-500" />
+                          <span className="truncate">{athlete.telefone}</span>
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
-                  {/* Alerta Médico com Tooltip (hover) */}
+                  {/* Alerta Médico: Hover Tooltip no Desktop + Tap Bottom Sheet no Mobile */}
                   {hasMedicalAlert ? (
                     <MedicalAlertTooltip
                       text={athlete.observacoes_medicas ?? ""}
+                      onTap={() =>
+                        setMobileInfoSheet({
+                          type: "medical",
+                          athleteName: athlete.name,
+                          restriction: athlete.observacoes_medicas ?? "",
+                        })
+                      }
                     />
                   ) : null}
                 </div>
@@ -607,14 +692,24 @@ export function AthletesCrmModule({
                     <Target className="h-3 w-3 text-gold" />
                     Objetivo
                   </span>
-                  <p className="mt-0.5 truncate text-xs font-medium text-zinc-200">
+                  <p className="mt-0.5 line-clamp-2 text-xs font-medium text-zinc-200">
                     {athlete.objetivo || "Objetivo não definido"}
                   </p>
                 </div>
 
-                {/* Tags Limitadas (máx 2 + badge +X) */}
+                {/* Tags Limitadas (máx 2 + badge +X interativo no Desktop e Mobile) */}
                 <div className="min-h-[24px]">
-                  <LimitedTagsRow tags={athlete.tags} />
+                  <LimitedTagsRow
+                    tags={athlete.tags}
+                    onOverflowTap={(hiddenTags, allTags) =>
+                      setMobileInfoSheet({
+                        type: "tags",
+                        athleteName: athlete.name,
+                        hiddenTags,
+                        allTags,
+                      })
+                    }
+                  />
                 </div>
 
                 {/* Contagem regressiva exclusiva para Inativos */}
@@ -782,6 +877,14 @@ export function AthletesCrmModule({
                               <MedicalAlertTooltip
                                 text={athlete.observacoes_medicas ?? ""}
                                 placement={rowIndex === 0 ? "bottom" : "top"}
+                                onTap={() =>
+                                  setMobileInfoSheet({
+                                    type: "medical",
+                                    athleteName: athlete.name,
+                                    restriction:
+                                      athlete.observacoes_medicas ?? "",
+                                  })
+                                }
                               />
                             ) : null}
                           </div>
@@ -804,6 +907,14 @@ export function AthletesCrmModule({
                       <LimitedTagsRow
                         tags={athlete.tags}
                         placement={rowIndex === 0 ? "bottom" : "top"}
+                        onOverflowTap={(hiddenTags, allTags) =>
+                          setMobileInfoSheet({
+                            type: "tags",
+                            athleteName: athlete.name,
+                            hiddenTags,
+                            allTags,
+                          })
+                        }
                       />
                     </td>
 
@@ -1300,6 +1411,157 @@ export function AthletesCrmModule({
               <X className="h-3.5 w-3.5" />
             </button>
           </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      {/* Bottom Sheet Interativo para Touch / Mobile (Alerta Médico & Tags +X) */}
+      <AnimatePresence>
+        {mobileInfoSheet ? (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              mobileInfoSheet.type === "medical"
+                ? "Restrição Médica do Aluno"
+                : "Tags do Aluno"
+            }
+            className="fixed inset-0 z-[80] flex items-end justify-center sm:items-center sm:p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={() => setMobileInfoSheet(null)}
+              className="fixed inset-0 bg-zinc-950/80 backdrop-blur-sm"
+            />
+
+            <motion.div
+              initial={{ y: "100%", opacity: 0.8 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: "100%", opacity: 0.8 }}
+              transition={{ type: "spring", stiffness: 380, damping: 34 }}
+              className={cn(
+                "relative z-10 w-full max-w-md rounded-t-3xl border bg-zinc-950 p-5 pb-8 shadow-2xl sm:rounded-2xl sm:pb-6",
+                mobileInfoSheet.type === "medical"
+                  ? "border-red-500/45"
+                  : "border-gold/45"
+              )}
+            >
+              {/* Drag indicator pill on mobile */}
+              <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-zinc-800 sm:hidden" />
+
+              {mobileInfoSheet.type === "medical" ? (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-red-500/45 bg-red-500/15 text-red-400">
+                        <ShieldAlert className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-red-400">
+                          Restrição Médica
+                        </span>
+                        <h3 className="text-sm font-bold text-zinc-100">
+                          {mobileInfoSheet.athleteName}
+                        </h3>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setMobileInfoSheet(null)}
+                      aria-label="Fechar restrição médica"
+                      className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-100"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="rounded-xl border border-red-500/30 bg-red-950/35 p-4">
+                    <p className="whitespace-pre-line text-sm leading-relaxed text-red-100">
+                      {mobileInfoSheet.restriction}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setMobileInfoSheet(null)}
+                    className="flex h-10 w-full items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-bold text-zinc-200 transition-colors hover:border-zinc-700"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/45 bg-gold/15 text-gold">
+                        <Tag className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gold">
+                          Tags de Segmentação
+                        </span>
+                        <h3 className="text-sm font-bold text-zinc-100">
+                          {mobileInfoSheet.athleteName}
+                        </h3>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setMobileInfoSheet(null)}
+                      aria-label="Fechar tags"
+                      className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-100"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Tags Ocultadas no Card ({mobileInfoSheet.hiddenTags.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {mobileInfoSheet.hiddenTags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="inline-flex rounded-lg border border-gold/40 bg-gold/15 px-2.5 py-1 text-xs font-semibold text-gold"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 border-t border-zinc-800/80 pt-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Todas as Tags ({mobileInfoSheet.allTags.length})
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {mobileInfoSheet.allTags.map((tag) => (
+                        <span
+                          key={`all-${tag}`}
+                          className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setMobileInfoSheet(null)}
+                    className="flex h-10 w-full items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-xs font-bold text-zinc-200 transition-colors hover:border-zinc-700"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              )}
+            </motion.div>
+          </div>
         ) : null}
       </AnimatePresence>
     </div>

@@ -14,6 +14,7 @@ import {
 import { usePathname } from "next/navigation";
 import { DesktopSidebar } from "@/components/features/navigation/desktop-sidebar";
 import { MobileBottomBar } from "@/components/features/navigation/mobile-bottom-bar";
+import { MobileHeaderDrawer } from "@/components/features/navigation/mobile-header-drawer";
 import {
   ATHLETE_SELECTED_EVENT,
   ATHLETES_UPDATED_EVENT,
@@ -253,6 +254,9 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
           onHideSidebar={handleHideSidebar}
           onRestoreSidebar={handleRestoreSidebar}
         />
+
+        {/* Mobile Header + Left Slide-over Drawer (lg:hidden - Zero impact on Desktop Sidebar) */}
+        <MobileHeaderDrawer initialAthletes={initialAthletes} />
 
         {/* Elastic Main Workspace Container (Zero Horizontal Overflow) */}
         <main

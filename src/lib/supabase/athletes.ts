@@ -224,9 +224,26 @@ function normalizeTags(rawTags: unknown): string[] {
       .filter((item) => item.length > 0);
   }
   if (typeof rawTags === "string" && rawTags.trim().length > 0) {
-    return rawTags
+    const trimmed = rawTags.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((item) => String(item ?? "").trim())
+            .filter((item) => item.length > 0);
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    const unwrapped =
+      trimmed.startsWith("{") && trimmed.endsWith("}")
+        ? trimmed.slice(1, -1)
+        : trimmed;
+    return unwrapped
       .split(",")
-      .map((item) => item.trim())
+      .map((item) => item.trim().replace(/^"|"$/g, ""))
       .filter((item) => item.length > 0);
   }
   return [];
