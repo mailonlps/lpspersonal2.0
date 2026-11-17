@@ -70,6 +70,8 @@ export interface YouTubeSearchVideoItem {
   channelTitle: string;
   thumbnailUrl: string;
   durationHint?: string;
+  durationSeconds?: number;
+  videoUrl?: string;
   isShort?: boolean;
 }
 

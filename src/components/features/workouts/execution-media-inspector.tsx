@@ -53,6 +53,60 @@ interface ExecutionMediaInspectorProps {
 
 type ImageSourceTab = "upload" | "web";
 
+function parseDurationStringToSeconds(str?: string): number | null {
+  if (!str) return null;
+  const clean = str.trim().toLowerCase();
+  if (clean.endsWith("s") && !clean.includes(":")) {
+    const s = parseInt(clean.replace("s", ""), 10);
+    return isNaN(s) ? null : s;
+  }
+  if (clean.includes(":")) {
+    const parts = clean.split(":").map((p) => parseInt(p, 10));
+    if (parts.some(isNaN)) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
+/**
+ * Regra Absoluta de Filtragem:
+ * Condição A: Se o item possuir a identificação explícita de 'short' na URL, classifique-o como Vídeo curto.
+ * Condição B: Se a duração do vídeo for inferior a 60 segundos, classifique-o como Vídeo curto.
+ * Condição C: Qualquer item que não caia nas regras A ou B deve ser classificado obrigatoriamente como Vídeo longo.
+ */
+export function isYouTubeShortVideo(item: YouTubeSearchVideoItem): boolean {
+  const candidateUrl = (
+    item.videoUrl ||
+    (item.isShort
+      ? `https://www.youtube.com/shorts/${item.videoId}`
+      : `https://www.youtube.com/watch?v=${item.videoId}`)
+  ).toLowerCase();
+
+  // Condição A: Se o item possuir a identificação explícita de 'short' na URL, classifique-o como Vídeo curto.
+  if (candidateUrl.includes("short")) {
+    return true;
+  }
+
+  // Condição B: Se a duração do vídeo for inferior a 60 segundos, classifique-o como Vídeo curto.
+  if (
+    typeof item.durationSeconds === "number" &&
+    item.durationSeconds > 0 &&
+    item.durationSeconds < 60
+  ) {
+    return true;
+  }
+  if (item.durationHint) {
+    const parsedSecs = parseDurationStringToSeconds(item.durationHint);
+    if (parsedSecs !== null && parsedSecs < 60) {
+      return true;
+    }
+  }
+
+  // Condição C: Qualquer item que não caia nas regras A ou B deve ser classificado obrigatoriamente como Vídeo longo.
+  return false;
+}
+
 export function ExecutionMediaInspector({
   exercise,
   onUpdateMedia,
@@ -132,13 +186,47 @@ export function ExecutionMediaInspector({
           nextPageToken?: string | null;
           nextShortsPageToken?: string | null;
         };
-        const fallbackItems = data.items ?? [];
-        setVideoResults(
-          data.videos ?? fallbackItems.filter((item) => !item.isShort)
-        );
-        setShortsResults(
-          data.shorts ?? fallbackItems.filter((item) => Boolean(item.isShort))
-        );
+
+        const incomingAll = [
+          ...(data.items ?? []),
+          ...(data.shorts ?? []),
+          ...(data.videos ?? []),
+        ];
+
+        const seenIds = new Set<string>();
+        const uniqueItems: YouTubeSearchVideoItem[] = [];
+        for (const item of incomingAll) {
+          if (item?.videoId && !seenIds.has(item.videoId)) {
+            seenIds.add(item.videoId);
+            uniqueItems.push(item);
+          }
+        }
+
+        const separatedShorts: YouTubeSearchVideoItem[] = [];
+        const separatedVideos: YouTubeSearchVideoItem[] = [];
+
+        for (const item of uniqueItems) {
+          if (isYouTubeShortVideo(item)) {
+            separatedShorts.push({
+              ...item,
+              isShort: true,
+              videoUrl:
+                item.videoUrl ||
+                `https://www.youtube.com/shorts/${item.videoId}`,
+            });
+          } else {
+            separatedVideos.push({
+              ...item,
+              isShort: false,
+              videoUrl:
+                item.videoUrl ||
+                `https://www.youtube.com/watch?v=${item.videoId}`,
+            });
+          }
+        }
+
+        setShortsResults(separatedShorts);
+        setVideoResults(separatedVideos);
         setNextPageToken(data.nextPageToken ?? null);
         setNextShortsPageToken(data.nextShortsPageToken ?? null);
         setApiSource(data.source ?? "youtube_api_v3");
@@ -191,31 +279,64 @@ export function ExecutionMediaInspector({
           source?: string;
           videos?: YouTubeSearchVideoItem[];
           shorts?: YouTubeSearchVideoItem[];
+          items?: YouTubeSearchVideoItem[];
           nextPageToken?: string | null;
           nextShortsPageToken?: string | null;
         };
-        const incomingVideos = data.videos ?? [];
-        const incomingShorts = data.shorts ?? [];
 
-        if (incomingVideos.length > 0) {
-          setVideoResults((prev) => {
-            const existingIds = new Set(prev.map((item) => item.videoId));
-            const uniqueIncoming = incomingVideos.filter(
-              (item) => !existingIds.has(item.videoId)
-            );
-            return [...prev, ...uniqueIncoming];
-          });
-        }
+        const incomingAll = [
+          ...(data.items ?? []),
+          ...(data.shorts ?? []),
+          ...(data.videos ?? []),
+        ];
 
-        if (incomingShorts.length > 0) {
-          setShortsResults((prev) => {
-            const existingIds = new Set(prev.map((item) => item.videoId));
-            const uniqueIncoming = incomingShorts.filter(
-              (item) => !existingIds.has(item.videoId)
-            );
-            return [...prev, ...uniqueIncoming];
-          });
-        }
+        setShortsResults((prevShorts) => {
+          const currentShortIds = new Set(prevShorts.map((i) => i.videoId));
+          const newShorts: YouTubeSearchVideoItem[] = [];
+
+          for (const item of incomingAll) {
+            if (
+              item?.videoId &&
+              !currentShortIds.has(item.videoId) &&
+              isYouTubeShortVideo(item)
+            ) {
+              currentShortIds.add(item.videoId);
+              newShorts.push({
+                ...item,
+                isShort: true,
+                videoUrl:
+                  item.videoUrl ||
+                  `https://www.youtube.com/shorts/${item.videoId}`,
+              });
+            }
+          }
+
+          return [...prevShorts, ...newShorts];
+        });
+
+        setVideoResults((prevVideos) => {
+          const currentVideoIds = new Set(prevVideos.map((i) => i.videoId));
+          const newVideos: YouTubeSearchVideoItem[] = [];
+
+          for (const item of incomingAll) {
+            if (
+              item?.videoId &&
+              !currentVideoIds.has(item.videoId) &&
+              !isYouTubeShortVideo(item)
+            ) {
+              currentVideoIds.add(item.videoId);
+              newVideos.push({
+                ...item,
+                isShort: false,
+                videoUrl:
+                  item.videoUrl ||
+                  `https://www.youtube.com/watch?v=${item.videoId}`,
+              });
+            }
+          }
+
+          return [...prevVideos, ...newVideos];
+        });
 
         setNextPageToken(data.nextPageToken ?? null);
         setNextShortsPageToken(data.nextShortsPageToken ?? null);
@@ -616,7 +737,7 @@ export function ExecutionMediaInspector({
           ) : null}
         </AnimatePresence>
 
-        {/* YouTube Results Container: Dedicated "Vídeos" & "Shorts" Sections */}
+        {/* YouTube Results Container: Split-View em 2 Colunas + Paginação Dupla Fixa */}
         {isSearching ? (
           <div className="flex min-h-[140px] items-center justify-center rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-6">
             <LpsPulse
@@ -625,11 +746,12 @@ export function ExecutionMediaInspector({
             />
           </div>
         ) : videoResults.length > 0 || shortsResults.length > 0 ? (
-          <div className="space-y-4">
+          <div className="space-y-3.5">
+            {/* Header resumo */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
               <span>
-                {videoResults.length} vídeos • {shortsResults.length} Shorts
-                encontrados • Clique em{" "}
+                {shortsResults.length} Shorts (Coluna Esquerda) •{" "}
+                {videoResults.length} Vídeos Longos (Coluna Direita) • Clique em{" "}
                 <strong className="text-zinc-300">Selecionar</strong>
               </span>
               <span className="uppercase tracking-wider text-gold/80">
@@ -639,242 +761,281 @@ export function ExecutionMediaInspector({
               </span>
             </div>
 
-            <div className="max-h-[520px] space-y-5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3">
-              {/* SECÇÃO 1: SHORTS (Fileira / Carrossel Horizontal em Formato Vertical 9:16) */}
-              {shortsResults.length > 0 ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between border-b border-zinc-800/80 pb-1.5">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gold">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>Shorts</span>
-                    </div>
-                    <span className="rounded-md border border-gold/30 bg-gold/10 px-2 py-0.5 text-[10px] font-semibold text-gold">
-                      {shortsResults.length} Curtos (Vertical)
-                    </span>
-                  </div>
-
-                  <div className="flex gap-3 overflow-x-auto pb-2 pt-0.5">
-                    {shortsResults.map((shortVideo) => {
-                      const isSelected =
-                        exercise.videoId === shortVideo.videoId;
-                      const isPreviewing =
-                        previewVideoId === shortVideo.videoId;
-
-                      return (
-                        <div
-                          key={`short-${shortVideo.videoId}`}
-                          className={cn(
-                            "group flex w-[160px] shrink-0 flex-col justify-between overflow-hidden rounded-xl border bg-zinc-900/90 transition-all sm:w-[172px]",
-                            isSelected
-                              ? "border-gold ring-1 ring-gold/50 shadow-gold-sm"
-                              : isPreviewing
-                                ? "border-gold/60"
-                                : "border-zinc-800/90 hover:border-zinc-700"
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewVideoId(shortVideo.videoId)
-                            }
-                            className="relative aspect-[9/16] max-h-[210px] w-full overflow-hidden bg-zinc-950 text-left"
-                          >
-                            <img
-                              src={shortVideo.thumbnailUrl}
-                              alt={shortVideo.title}
-                              loading="lazy"
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/45 opacity-0 transition-opacity group-hover:opacity-100">
-                              <span className="inline-flex items-center gap-1 rounded-full border border-gold bg-zinc-950/90 px-2.5 py-1 text-[10px] font-bold text-gold shadow-gold-sm">
-                                <Play className="h-3 w-3 fill-gold" />
-                                Ver Short
-                              </span>
-                            </div>
-
-                            <span className="absolute left-2 top-2 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-gold">
-                              Shorts
-                            </span>
-
-                            {isSelected ? (
-                              <span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-gold px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-zinc-950 shadow">
-                                <CheckCircle2 className="h-2.5 w-2.5 stroke-[2.5]" />
-                                Ativo
-                              </span>
-                            ) : null}
-                          </button>
-
-                          <div className="flex flex-1 flex-col justify-between space-y-2 p-2.5">
-                            <div>
-                              <p
-                                title={shortVideo.title}
-                                className="line-clamp-2 text-[11px] font-semibold leading-snug text-zinc-100"
-                              >
-                                {shortVideo.title}
-                              </p>
-                              <p className="mt-0.5 truncate text-[10px] text-zinc-400">
-                                {shortVideo.channelTitle}
-                              </p>
-                            </div>
-
-                            <div className="flex flex-col gap-1.5 pt-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPreviewVideoId(shortVideo.videoId)
-                                }
-                                className="flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-950 px-2 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold"
-                              >
-                                <Eye className="h-3 w-3 shrink-0" />
-                                <span>Ver</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleSelectVideo(shortVideo.videoId)
-                                }
-                                className={cn(
-                                  "flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-bold transition-all active:scale-95",
-                                  isSelected
-                                    ? "bg-gold text-zinc-950 shadow-gold-sm"
-                                    : "border border-gold/40 bg-gold/15 text-gold hover:bg-gold hover:text-zinc-950"
-                                )}
-                              >
-                                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                                <span>
-                                  {isSelected ? "Selecionado" : "Selecionar"}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* SECÇÃO 2: VÍDEOS NORMAIS (Grelha Principal Horizontal 16:9) */}
-              {videoResults.length > 0 ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between border-b border-zinc-800/80 pb-1.5">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-100">
-                      <Video className="h-3.5 w-3.5 text-gold" />
-                      <span>Vídeos</span>
-                    </div>
-                    <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] font-semibold text-zinc-400">
-                      {videoResults.length} Horizontais
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                    {videoResults.map((video) => {
-                      const isSelected = exercise.videoId === video.videoId;
-                      const isPreviewing = previewVideoId === video.videoId;
-
-                      return (
-                        <div
-                          key={`video-${video.videoId}`}
-                          className={cn(
-                            "group flex flex-col justify-between overflow-hidden rounded-xl border bg-zinc-900/85 transition-all",
-                            isSelected
-                              ? "border-gold ring-1 ring-gold/50 shadow-gold-sm"
-                              : isPreviewing
-                                ? "border-gold/60"
-                                : "border-zinc-800/90 hover:border-zinc-700"
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setPreviewVideoId(video.videoId)}
-                            className="relative aspect-video w-full overflow-hidden bg-zinc-950 text-left"
-                          >
-                            <img
-                              src={video.thumbnailUrl}
-                              alt={video.title}
-                              loading="lazy"
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/45 opacity-0 transition-opacity group-hover:opacity-100">
-                              <span className="inline-flex items-center gap-1.5 rounded-full border border-gold bg-zinc-950/90 px-3 py-1 text-[11px] font-bold text-gold shadow-gold-sm">
-                                <Play className="h-3 w-3 fill-gold" />
-                                Pré-visualizar
-                              </span>
-                            </div>
-
-                            <span className="absolute left-2 top-2 rounded bg-zinc-950/85 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-gold">
-                              {video.durationHint ?? "Vídeo"}
-                            </span>
-
-                            {isSelected ? (
-                              <span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-gold px-2 py-0.5 text-[10px] font-extrabold uppercase text-zinc-950 shadow">
-                                <CheckCircle2 className="h-3 w-3 stroke-[2.5]" />
-                                Ativo
-                              </span>
-                            ) : null}
-                          </button>
-
-                          <div className="flex flex-1 flex-col justify-between space-y-2.5 p-3">
-                            <div>
-                              <p
-                                title={video.title}
-                                className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100"
-                              >
-                                {video.title}
-                              </p>
-                              <p className="mt-0.5 truncate text-[10px] text-zinc-400">
-                                {video.channelTitle}
-                              </p>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                              <button
-                                type="button"
-                                onClick={() => setPreviewVideoId(video.videoId)}
-                                className="flex h-8 min-w-[68px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold"
-                              >
-                                <Eye className="h-3.5 w-3.5 shrink-0" />
-                                <span>Ver</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleSelectVideo(video.videoId)}
-                                className={cn(
-                                  "flex h-8 min-w-[104px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-bold transition-all active:scale-95",
-                                  isSelected
-                                    ? "bg-gold text-zinc-950 shadow-gold-sm"
-                                    : "border border-gold/40 bg-gold/15 text-gold hover:bg-gold hover:text-zinc-950"
-                                )}
-                              >
-                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                <span>
-                                  {isSelected ? "Selecionado" : "Selecionar"}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-
+            {/* BOTÃO 1 (TOPO): Centralizado logo abaixo da barra de pesquisa (antes de iniciar as colunas) */}
             {nextPageToken || nextShortsPageToken ? (
-              <div className="flex justify-center pt-1">
+              <div className="flex justify-center pt-0.5 pb-1">
                 <GoldButton
                   type="button"
                   variant="secondary"
                   isLoading={isLoadingMore}
-                  loadingLabel="A carregar mais vídeos e Shorts"
+                  loadingLabel="A carregar mais resultados..."
                   icon={<ChevronDown className="h-3.5 w-3.5" />}
                   onClick={() => void handleLoadMoreYouTubeVideos()}
-                  className="h-9 w-full sm:w-auto px-5 text-xs"
+                  className="h-9 w-full sm:w-auto px-6 text-xs shadow-gold-sm"
                 >
-                  Carregar Mais
+                  Carregar Mais Resultados
+                </GoldButton>
+              </div>
+            ) : null}
+
+            {/* 1. Layout Estrito em Colunas (Split-View): Grid principal de 2 colunas no desktop */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Coluna da Esquerda (Vídeos curtos): Exiba EXCLUSIVAMENTE Shorts em grade de 2 colunas */}
+              <div className="flex flex-col rounded-2xl border border-zinc-800/90 bg-zinc-950/70 p-3">
+                <div className="mb-3 flex items-center justify-between border-b border-zinc-800/80 pb-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gold">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Vídeos Curtos (Shorts)</span>
+                  </div>
+                  <span className="rounded-md border border-gold/30 bg-gold/10 px-2 py-0.5 text-[10px] font-semibold text-gold">
+                    {shortsResults.length}{" "}
+                    {shortsResults.length === 1 ? "Short" : "Shorts"}
+                  </span>
+                </div>
+
+                {/* Rolagem natural de cima para baixo */}
+                <div className="max-h-[620px] flex-1 overflow-y-auto pr-1">
+                  {shortsResults.length > 0 ? (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {shortsResults.map((shortVideo) => {
+                        const isSelected =
+                          exercise.videoId === shortVideo.videoId;
+                        const isPreviewing =
+                          previewVideoId === shortVideo.videoId;
+
+                        return (
+                          <div
+                            key={`short-${shortVideo.videoId}`}
+                            className={cn(
+                              "group flex flex-col justify-between overflow-hidden rounded-xl border bg-zinc-900/90 transition-all",
+                              isSelected
+                                ? "border-gold ring-1 ring-gold/50 shadow-gold-sm"
+                                : isPreviewing
+                                  ? "border-gold/60"
+                                  : "border-zinc-800/90 hover:border-zinc-700"
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewVideoId(shortVideo.videoId)
+                              }
+                              className="relative aspect-[9/16] max-h-[220px] w-full overflow-hidden bg-zinc-950 text-left"
+                            >
+                              <img
+                                src={shortVideo.thumbnailUrl}
+                                alt={shortVideo.title}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                              <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/45 opacity-0 transition-opacity group-hover:opacity-100">
+                                <span className="inline-flex items-center gap-1 rounded-full border border-gold bg-zinc-950/90 px-2.5 py-1 text-[10px] font-bold text-gold shadow-gold-sm">
+                                  <Play className="h-3 w-3 fill-gold" />
+                                  Ver Short
+                                </span>
+                              </div>
+
+                              <span className="absolute left-1.5 top-1.5 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-gold">
+                                {shortVideo.durationHint ?? "Shorts"}
+                              </span>
+
+                              {isSelected ? (
+                                <span className="absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-gold px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-zinc-950 shadow">
+                                  <CheckCircle2 className="h-2.5 w-2.5 stroke-[2.5]" />
+                                  Ativo
+                                </span>
+                              ) : null}
+                            </button>
+
+                            <div className="flex flex-1 flex-col justify-between space-y-2 p-2">
+                              <div>
+                                <p
+                                  title={shortVideo.title}
+                                  className="line-clamp-2 text-[11px] font-semibold leading-snug text-zinc-100"
+                                >
+                                  {shortVideo.title}
+                                </p>
+                                <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                                  {shortVideo.channelTitle}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-col gap-1.5 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewVideoId(shortVideo.videoId)
+                                  }
+                                  className="flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-950 px-2 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold"
+                                >
+                                  <Eye className="h-3 w-3 shrink-0" />
+                                  <span>Ver</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectVideo(shortVideo.videoId)
+                                  }
+                                  className={cn(
+                                    "flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-bold transition-all active:scale-95",
+                                    isSelected
+                                      ? "bg-gold text-zinc-950 shadow-gold-sm"
+                                      : "border border-gold/40 bg-gold/15 text-gold hover:bg-gold hover:text-zinc-950"
+                                  )}
+                                >
+                                  <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                  <span>
+                                    {isSelected ? "Selecionado" : "Selecionar"}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex h-36 flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800/80 bg-zinc-900/30 p-4 text-center text-xs text-zinc-500">
+                      Nenhum vídeo curto encontrado nesta pesquisa.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Coluna da Direita (Vídeos longos): Exiba EXCLUSIVAMENTE vídeos horizontais em lista vertical de 1 coluna */}
+              <div className="flex flex-col rounded-2xl border border-zinc-800/90 bg-zinc-950/70 p-3">
+                <div className="mb-3 flex items-center justify-between border-b border-zinc-800/80 pb-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-200">
+                    <Video className="h-3.5 w-3.5 text-gold" />
+                    <span>Vídeos Longos (Horizontais)</span>
+                  </div>
+                  <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] font-semibold text-zinc-400">
+                    {videoResults.length}{" "}
+                    {videoResults.length === 1 ? "Vídeo" : "Vídeos"}
+                  </span>
+                </div>
+
+                {/* Rolagem natural de cima para baixo */}
+                <div className="max-h-[620px] flex-1 overflow-y-auto pr-1">
+                  {videoResults.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-3">
+                      {videoResults.map((video) => {
+                        const isSelected = exercise.videoId === video.videoId;
+                        const isPreviewing = previewVideoId === video.videoId;
+
+                        return (
+                          <div
+                            key={`video-${video.videoId}`}
+                            className={cn(
+                              "group flex flex-col justify-between overflow-hidden rounded-xl border bg-zinc-900/85 transition-all",
+                              isSelected
+                                ? "border-gold ring-1 ring-gold/50 shadow-gold-sm"
+                                : isPreviewing
+                                  ? "border-gold/60"
+                                  : "border-zinc-800/90 hover:border-zinc-700"
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setPreviewVideoId(video.videoId)}
+                              className="relative aspect-video w-full overflow-hidden bg-zinc-950 text-left"
+                            >
+                              <img
+                                src={video.thumbnailUrl}
+                                alt={video.title}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                              <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/45 opacity-0 transition-opacity group-hover:opacity-100">
+                                <span className="inline-flex items-center gap-1.5 rounded-full border border-gold bg-zinc-950/90 px-3 py-1 text-[11px] font-bold text-gold shadow-gold-sm">
+                                  <Play className="h-3 w-3 fill-gold" />
+                                  Pré-visualizar
+                                </span>
+                              </div>
+
+                              <span className="absolute left-2 top-2 rounded bg-zinc-950/85 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-gold">
+                                {video.durationHint ?? "Vídeo"}
+                              </span>
+
+                              {isSelected ? (
+                                <span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-gold px-2 py-0.5 text-[10px] font-extrabold uppercase text-zinc-950 shadow">
+                                  <CheckCircle2 className="h-3 w-3 stroke-[2.5]" />
+                                  Ativo
+                                </span>
+                              ) : null}
+                            </button>
+
+                            <div className="flex flex-1 flex-col justify-between space-y-2.5 p-3">
+                              <div>
+                                <p
+                                  title={video.title}
+                                  className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100"
+                                >
+                                  {video.title}
+                                </p>
+                                <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                                  {video.channelTitle}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewVideoId(video.videoId)
+                                  }
+                                  className="flex h-8 min-w-[72px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 text-[11px] font-semibold text-zinc-300 transition-colors hover:border-gold/40 hover:text-gold"
+                                >
+                                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                                  <span>Ver</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectVideo(video.videoId)
+                                  }
+                                  className={cn(
+                                    "flex h-8 min-w-[110px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-bold transition-all active:scale-95",
+                                    isSelected
+                                      ? "bg-gold text-zinc-950 shadow-gold-sm"
+                                      : "border border-gold/40 bg-gold/15 text-gold hover:bg-gold hover:text-zinc-950"
+                                  )}
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  <span>
+                                    {isSelected ? "Selecionado" : "Selecionar"}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex h-36 flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800/80 bg-zinc-900/30 p-4 text-center text-xs text-zinc-500">
+                      Nenhum vídeo longo encontrado nesta pesquisa.
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* BOTÃO 2 (FUNDO): Centralizado no final do container principal */}
+            {nextPageToken || nextShortsPageToken ? (
+              <div className="flex justify-center pt-2">
+                <GoldButton
+                  type="button"
+                  variant="secondary"
+                  isLoading={isLoadingMore}
+                  loadingLabel="A carregar mais resultados..."
+                  icon={<ChevronDown className="h-3.5 w-3.5" />}
+                  onClick={() => void handleLoadMoreYouTubeVideos()}
+                  className="h-9 w-full sm:w-auto px-6 text-xs shadow-gold-sm"
+                >
+                  Carregar Mais Resultados
                 </GoldButton>
               </div>
             ) : null}
