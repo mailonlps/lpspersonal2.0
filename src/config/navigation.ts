@@ -20,7 +20,7 @@ export const LPS_NAV_ITEMS: NavItem[] = [
     id: "students",
     label: "Atletas & Alunos",
     shortLabel: "Alunos",
-    href: "/",
+    href: "/athletes",
     icon: Users,
   },
   {

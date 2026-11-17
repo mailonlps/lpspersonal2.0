@@ -12,7 +12,9 @@ export function MobileBottomBar() {
 
   const activeId = pathname?.startsWith("/factory-floor")
     ? "gym-floor"
-    : "command-center";
+    : pathname?.startsWith("/athletes")
+      ? "students"
+      : "command-center";
 
   function handleNavigate(href: string) {
     router.push(href);

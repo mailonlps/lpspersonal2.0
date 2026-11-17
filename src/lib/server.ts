@@ -108,6 +108,97 @@ export async function fetchActiveAthletesServer(): Promise<AthleteRecord[]> {
   return [];
 }
 
+export async function fetchAllAthletesServer(): Promise<{
+  user: { id: string; email: string } | null;
+  trainerName: string;
+  athletes: AthleteRecord[];
+}> {
+  const supabase = createClient();
+  if (!supabase) {
+    return { user: null, trainerName: "Treinador LPS", athletes: [] };
+  }
+
+  const sessionRes = await withTimeout(supabase.auth.getSession(), 1500);
+  let user: User | null = sessionRes?.data?.session?.user ?? null;
+
+  if (!user) {
+    const userRes = await withTimeout(supabase.auth.getUser(), 1500);
+    user = userRes?.data?.user ?? null;
+  }
+
+  if (!user) {
+    return { user: null, trainerName: "Treinador LPS", athletes: [] };
+  }
+
+  const trainerName = formatTrainerName(user);
+
+  const mapServerRow = (row: Record<string, unknown>): AthleteRecord => ({
+    id: String(row.id),
+    trainer_id: String(row.trainer_id ?? user?.id ?? ""),
+    name: String(row.name ?? "Atleta LPS"),
+    email: String(row.email ?? ""),
+    status: row.status === "inativo" ? "inativo" : "ativo",
+    created_at: String(row.created_at ?? new Date().toISOString()),
+    telefone: row.telefone ? String(row.telefone) : null,
+    objetivo: row.objetivo ? String(row.objetivo) : null,
+    tags: Array.isArray(row.tags)
+      ? row.tags.map((item) => String(item).trim()).filter(Boolean)
+      : [],
+    observacoes_medicas: row.observacoes_medicas
+      ? String(row.observacoes_medicas)
+      : null,
+    inativado_em: row.inativado_em ? String(row.inativado_em) : null,
+  });
+
+  try {
+    const fullQuery = await withTimeout(
+      supabase
+        .from("athletes")
+        .select(
+          "id, trainer_id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at"
+        )
+        .order("created_at", { ascending: false }),
+      2500
+    );
+
+    if (fullQuery && !fullQuery.error && Array.isArray(fullQuery.data)) {
+      return {
+        user: { id: user.id, email: user.email ?? "" },
+        trainerName,
+        athletes: fullQuery.data.map((row) =>
+          mapServerRow(row as Record<string, unknown>)
+        ),
+      };
+    }
+
+    const coreQuery = await withTimeout(
+      supabase
+        .from("athletes")
+        .select("id, name, email, status, created_at")
+        .order("created_at", { ascending: false }),
+      2500
+    );
+
+    if (coreQuery && !coreQuery.error && Array.isArray(coreQuery.data)) {
+      return {
+        user: { id: user.id, email: user.email ?? "" },
+        trainerName,
+        athletes: coreQuery.data.map((row) =>
+          mapServerRow(row as Record<string, unknown>)
+        ),
+      };
+    }
+  } catch (err) {
+    console.error("[LPS Server] Erro ao buscar todos os atletas:", err);
+  }
+
+  return {
+    user: { id: user.id, email: user.email ?? "" },
+    trainerName,
+    athletes: [],
+  };
+}
+
 export async function getCommandCenterSnapshot(): Promise<CommandCenterSnapshot> {
   const supabase = createClient();
 

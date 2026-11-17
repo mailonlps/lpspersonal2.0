@@ -340,8 +340,11 @@ export function DesktopSidebar({
             const isActive =
               item.id === "gym-floor"
                 ? pathname?.startsWith("/factory-floor")
-                : activeId === item.id &&
-                  !pathname?.startsWith("/factory-floor");
+                : item.id === "students"
+                  ? pathname?.startsWith("/athletes")
+                  : activeId === item.id &&
+                    !pathname?.startsWith("/factory-floor") &&
+                    !pathname?.startsWith("/athletes");
             const dynamicBadge =
               item.id === "students" ? String(athletesCount) : item.badge;
 

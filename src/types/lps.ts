@@ -19,6 +19,11 @@ export interface AthleteRecord {
   email: string;
   status: AthleteStatus;
   created_at: string;
+  telefone?: string | null;
+  objetivo?: string | null;
+  tags?: string[];
+  observacoes_medicas?: string | null;
+  inativado_em?: string | null;
 }
 
 export interface WorkoutRecord {
