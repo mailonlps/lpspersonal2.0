@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Tag,
   Target,
   Trash2,
   Undo2,
@@ -87,7 +88,7 @@ function MedicalAlertTooltip({
       <span
         tabIndex={0}
         aria-label={`Alerta médico: ${text}`}
-        className="inline-flex h-7 w-7 cursor-help items-center justify-center rounded-lg border border-red-500/40 bg-red-500/15 text-red-400 transition-colors hover:border-red-400 hover:bg-red-500/25 focus:outline-none focus:ring-2 focus:ring-red-500/40"
+        className="inline-flex h-7 w-7 cursor-default items-center justify-center rounded-lg border border-red-500/40 bg-red-500/15 text-red-400 transition-colors hover:border-red-400 hover:bg-red-500/25 focus:outline-none focus:ring-2 focus:ring-red-500/40"
       >
         <AlertTriangle className="h-3.5 w-3.5" />
       </span>
@@ -113,7 +114,13 @@ function MedicalAlertTooltip({
   );
 }
 
-function LimitedTagsRow({ tags }: { tags?: string[] }) {
+function LimitedTagsRow({
+  tags,
+  placement = "top",
+}: {
+  tags?: string[];
+  placement?: "top" | "bottom";
+}) {
   const list = tags ?? [];
   if (list.length === 0) {
     return (
@@ -122,7 +129,8 @@ function LimitedTagsRow({ tags }: { tags?: string[] }) {
   }
 
   const visibleTags = list.slice(0, 2);
-  const overflowCount = list.length - visibleTags.length;
+  const hiddenTags = list.slice(2);
+  const overflowCount = hiddenTags.length;
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -135,9 +143,43 @@ function LimitedTagsRow({ tags }: { tags?: string[] }) {
         </span>
       ))}
       {overflowCount > 0 ? (
-        <span className="inline-flex items-center rounded-md border border-zinc-700/90 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-zinc-300">
-          +{overflowCount}
-        </span>
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="group/tags relative inline-flex shrink-0"
+        >
+          <span
+            tabIndex={0}
+            aria-label={`Mais ${overflowCount} tags: ${hiddenTags.join(", ")}`}
+            className="inline-flex cursor-default items-center rounded-md border border-zinc-700/90 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-zinc-300 transition-colors hover:border-gold/50 hover:text-gold focus:outline-none focus:ring-2 focus:ring-gold/30"
+          >
+            +{overflowCount}
+          </span>
+
+          <div
+            role="tooltip"
+            className={cn(
+              "pointer-events-none absolute left-0 z-50 w-52 scale-95 rounded-xl border border-gold/40 bg-zinc-950/95 p-2.5 text-left opacity-0 shadow-2xl backdrop-blur-xl transition-all duration-150 group-hover/tags:scale-100 group-hover/tags:opacity-100 group-focus-within/tags:scale-100 group-focus-within/tags:opacity-100",
+              placement === "top"
+                ? "bottom-full mb-2 origin-bottom-left"
+                : "top-full mt-2 origin-top-left"
+            )}
+          >
+            <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-gold">
+              <Tag className="h-3 w-3 shrink-0" />
+              <span>Outras Tags</span>
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {hiddenTags.map((hiddenTag) => (
+                <span
+                  key={hiddenTag}
+                  className="inline-flex rounded-md border border-gold/30 bg-gold/10 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
+                >
+                  {hiddenTag}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -759,7 +801,10 @@ export function AthletesCrmModule({
 
                     {/* Tags (Máximo 2 + badge +X) */}
                     <td className="px-4 py-3.5">
-                      <LimitedTagsRow tags={athlete.tags} />
+                      <LimitedTagsRow
+                        tags={athlete.tags}
+                        placement={rowIndex === 0 ? "bottom" : "top"}
+                      />
                     </td>
 
                     {/* Contato ou Contagem Regressiva */}
