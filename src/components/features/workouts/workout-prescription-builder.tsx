@@ -1940,7 +1940,7 @@ export function WorkoutPrescriptionBuilder({
                     <Reorder.Item
                       key={block.blockKey}
                       value={block}
-                      layout={false}
+                      layout="position"
                       ref={(node: HTMLElement | null) => {
                         if (node) {
                           blockItemElementRefs.current.set(
