@@ -4,7 +4,50 @@ import type { AthleteRecord, AthleteStatus } from "@/types/lps";
 
 export const ATHLETES_UPDATED_EVENT = "lps:athletes-updated";
 export const ATHLETE_SELECTED_EVENT = "lps:athlete-selected";
+export const LAST_SELECTED_ATHLETE_STORAGE_KEY = "lps_last_athlete";
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
+
+export function readSavedSelectedAthleteId(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return (
+      window.localStorage.getItem(LAST_SELECTED_ATHLETE_STORAGE_KEY) ?? ""
+    ).trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveSelectedAthleteId(athleteId: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = athleteId.trim();
+  if (!trimmed) return;
+  try {
+    window.localStorage.setItem(LAST_SELECTED_ATHLETE_STORAGE_KEY, trimmed);
+  } catch {
+    // Ignore storage write restrictions
+  }
+}
+
+export function resolvePreferredAthleteId(
+  athletes: AthleteRecord[],
+  fallbackId?: string
+): string {
+  const activeList = athletes.filter((item) => item.status === "ativo");
+  const savedId = readSavedSelectedAthleteId();
+
+  if (savedId) {
+    if (activeList.length === 0 || activeList.some((a) => a.id === savedId)) {
+      return savedId;
+    }
+  }
+
+  if (fallbackId && activeList.some((a) => a.id === fallbackId)) {
+    return fallbackId;
+  }
+
+  return activeList[0]?.id ?? "";
+}
 
 export function notifyAthletesUpdated(activeCount: number) {
   if (typeof window === "undefined") return;
@@ -20,6 +63,7 @@ export function notifyAthleteSelected(
   athlete?: AthleteRecord
 ) {
   if (typeof window === "undefined") return;
+  saveSelectedAthleteId(athleteId);
   window.dispatchEvent(
     new CustomEvent<{ athleteId: string; athlete?: AthleteRecord }>(
       ATHLETE_SELECTED_EVENT,

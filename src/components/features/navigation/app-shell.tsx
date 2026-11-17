@@ -19,6 +19,9 @@ import {
   ATHLETES_UPDATED_EVENT,
   fetchAthletesFromSupabase,
   notifyAthleteSelected,
+  readSavedSelectedAthleteId,
+  resolvePreferredAthleteId,
+  saveSelectedAthleteId,
 } from "@/lib/supabase/athletes";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
@@ -59,29 +62,27 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     useState<VisibleSidebarMode>("expanded");
 
   const [athletes, setAthletes] = useState<AthleteRecord[]>(initialAthletes);
-  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(
-    initialAthletes.find((item) => item.status === "ativo")?.id ?? ""
+  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(() =>
+    resolvePreferredAthleteId(initialAthletes)
   );
 
   const refreshAthletes = useCallback(async () => {
     const remoteAthletes = await fetchAthletesFromSupabase();
     if (remoteAthletes.length > 0) {
       setAthletes(remoteAthletes);
-      const firstActive = remoteAthletes.find(
-        (item) => item.status === "ativo"
-      );
-      if (firstActive) {
-        setSelectedAthleteId((prev) =>
-          remoteAthletes.some((a) => a.id === prev && a.status === "ativo")
-            ? prev
-            : firstActive.id
-        );
-      }
+      setSelectedAthleteId((prev) => {
+        const preferred = resolvePreferredAthleteId(remoteAthletes, prev);
+        if (preferred) {
+          saveSelectedAthleteId(preferred);
+        }
+        return preferred;
+      });
     }
   }, []);
 
   const selectAthlete = useCallback(
     (athleteId: string, athleteRecord?: AthleteRecord) => {
+      saveSelectedAthleteId(athleteId);
       setSelectedAthleteId(athleteId);
       if (athleteRecord) {
         setAthletes((prev) =>
@@ -95,16 +96,21 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     []
   );
 
-  // Sync SSR initialAthletes if updated on server navigation
+  // Sync SSR initialAthletes and localStorage lps_last_athlete on client mount
   useEffect(() => {
+    const savedId = readSavedSelectedAthleteId();
     if (initialAthletes.length > 0) {
       setAthletes((prev) => (prev.length === 0 ? initialAthletes : prev));
-      const firstActive = initialAthletes.find(
-        (item) => item.status === "ativo"
+      const preferred = resolvePreferredAthleteId(
+        initialAthletes,
+        savedId || undefined
       );
-      if (firstActive) {
-        setSelectedAthleteId((prev) => prev || firstActive.id);
+      if (preferred) {
+        setSelectedAthleteId(preferred);
+        saveSelectedAthleteId(preferred);
       }
+    } else if (savedId) {
+      setSelectedAthleteId(savedId);
     }
   }, [initialAthletes]);
 

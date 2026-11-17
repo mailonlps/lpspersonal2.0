@@ -35,6 +35,9 @@ import {
   fetchAthletesFromSupabase,
   notifyAthleteSelected,
   notifyAthletesUpdated,
+  readSavedSelectedAthleteId,
+  resolvePreferredAthleteId,
+  saveSelectedAthleteId,
   updateAthleteStatusInSupabase,
 } from "@/lib/supabase/athletes";
 import { cleanupLegacyUserMetadataIfNeeded } from "@/lib/supabase/client";
@@ -79,12 +82,18 @@ export function SplitWorkspace({
       ? initialAthletes
       : athleteSelection?.athletes ?? []
   );
-  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(
-    athleteSelection?.selectedAthleteId ||
+  const [selectedAthleteId, setSelectedAthleteId] = useState<string>(() => {
+    const savedId = readSavedSelectedAthleteId();
+    if (savedId) {
+      return savedId;
+    }
+    return (
+      athleteSelection?.selectedAthleteId ||
       initialAthletes.find((a) => a.status === "ativo")?.id ||
       student?.id ||
       ""
-  );
+    );
+  });
   const [activeWorkout, setActiveWorkout] = useState<WorkoutRecord | null>(
     null
   );
@@ -99,6 +108,14 @@ export function SplitWorkspace({
   const [togglingAthleteId, setTogglingAthleteId] = useState<string | null>(
     null
   );
+
+  // Hydrate saved athlete from localStorage (lps_last_athlete) on client mount
+  useEffect(() => {
+    const savedId = readSavedSelectedAthleteId();
+    if (savedId) {
+      setSelectedAthleteId(savedId);
+    }
+  }, []);
 
   // Sync with global AthleteSelectionContext when Flyout Menu updates selected athlete
   useEffect(() => {
@@ -125,12 +142,13 @@ export function SplitWorkspace({
       if (!active || remoteAthletes.length === 0) return;
       setAthletes(remoteAthletes);
       athleteSelection?.setAthletes(remoteAthletes);
-      const firstActive = remoteAthletes.find(
-        (item) => item.status === "ativo"
-      );
-      if (firstActive) {
-        setSelectedAthleteId((prev) => prev || firstActive.id);
-      }
+      setSelectedAthleteId((prev) => {
+        const preferred = resolvePreferredAthleteId(remoteAthletes, prev);
+        if (preferred) {
+          saveSelectedAthleteId(preferred);
+        }
+        return preferred;
+      });
       const activeTotal = remoteAthletes.filter(
         (item) => item.status === "ativo"
       ).length;
