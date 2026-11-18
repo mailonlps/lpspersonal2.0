@@ -167,6 +167,26 @@ export async function fetchAllAthletesServer(): Promise<{
   });
 
   try {
+    const fullQuery = await withTimeout(
+      supabase
+        .from("athletes")
+        .select(
+          "id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at"
+        )
+        .order("created_at", { ascending: false }),
+      2500
+    );
+
+    if (fullQuery && !fullQuery.error && Array.isArray(fullQuery.data)) {
+      return {
+        user: { id: user.id, email: user.email ?? "" },
+        trainerName,
+        athletes: fullQuery.data.map((row) =>
+          mapServerRow(row as Record<string, unknown>)
+        ),
+      };
+    }
+
     const coreQuery = await withTimeout(
       supabase
         .from("athletes")

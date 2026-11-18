@@ -697,33 +697,65 @@ async function flushSingleAthleteMutation(
   const athlete = item.athleteSnapshot;
   if (!athlete) return;
 
-  // Utiliza estritamente as colunas reais da tabela public.athletes para evitar erros HTTP 400 (42703 trainer_id inexistente)
+  // Sincroniza campos completos do CRM na tabela public.athletes (com fallback gracioso caso colunas extras não existam)
   if (item.mutationType === "athlete_create") {
-    const payload: Record<string, unknown> = {
+    const fullPayload: Record<string, unknown> = {
       id: athlete.id,
       name: athlete.name,
       email: athlete.email,
       status: athlete.status,
+      telefone: athlete.telefone ?? null,
+      objetivo: athlete.objetivo ?? null,
+      tags: Array.isArray(athlete.tags) ? athlete.tags : [],
+      observacoes_medicas: athlete.observacoes_medicas ?? null,
+      inativado_em: athlete.inativado_em ?? null,
     };
-    // trainer_id removido para prevenir erro 42703 (coluna inexistente em public.athletes)
 
     const { error } = await withSyncTimeout(
-      supabase.from("athletes").upsert(payload, { onConflict: "id" }),
+      supabase.from("athletes").upsert(fullPayload, { onConflict: "id" }),
       10000,
       `UPSERT public.athletes (${athlete.name})`
     );
 
-    if (error && !isMissingTableError(error)) {
-      console.error(
-        `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.athletes (${athlete.name} / ${athlete.id}):`,
-        {
-          code: error.code,
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
+    if (error) {
+      if (isSchemaOrMissingColumnError(error)) {
+        console.warn(
+          `[LPS Sync Push Warning] Colunas extras de CRM não detectadas em public.athletes para "${athlete.name}". Executando fallback para colunas básicas:`,
+          error.message
+        );
+        const corePayload = {
+          id: athlete.id,
+          name: athlete.name,
+          email: athlete.email,
+          status: athlete.status,
+        };
+        const { error: fallbackErr } = await withSyncTimeout(
+          supabase.from("athletes").upsert(corePayload, { onConflict: "id" }),
+          10000,
+          `UPSERT (fallback) public.athletes (${athlete.name})`
+        );
+        if (fallbackErr && !isMissingTableError(fallbackErr)) {
+          console.error(
+            `[LPS Sync Push Error] Falha completa no UPSERT (fallback) public.athletes:`,
+            fallbackErr
+          );
+          throw fallbackErr;
         }
-      );
-      throw error;
+        return;
+      }
+
+      if (!isMissingTableError(error)) {
+        console.error(
+          `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.athletes (${athlete.name} / ${athlete.id}):`,
+          {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+          }
+        );
+        throw error;
+      }
     }
     return;
   }
@@ -733,29 +765,61 @@ async function flushSingleAthleteMutation(
     item.mutationType === "athlete_archive" ||
     item.mutationType === "athlete_restore"
   ) {
-    const payload: Record<string, unknown> = {
+    const fullPayload: Record<string, unknown> = {
       name: athlete.name,
       email: athlete.email,
       status: athlete.status,
+      telefone: athlete.telefone ?? null,
+      objetivo: athlete.objetivo ?? null,
+      tags: Array.isArray(athlete.tags) ? athlete.tags : [],
+      observacoes_medicas: athlete.observacoes_medicas ?? null,
+      inativado_em: athlete.inativado_em ?? null,
     };
 
     const { error } = await withSyncTimeout(
-      supabase.from("athletes").update(payload).eq("id", athlete.id),
+      supabase.from("athletes").update(fullPayload).eq("id", athlete.id),
       10000,
       `UPDATE public.athletes (${athlete.name})`
     );
 
-    if (error && !isMissingTableError(error)) {
-      console.error(
-        `[LPS Sync Push Error] Falha completa do Supabase no UPDATE public.athletes (${athlete.name} / ${athlete.id}):`,
-        {
-          code: error.code,
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
+    if (error) {
+      if (isSchemaOrMissingColumnError(error)) {
+        console.warn(
+          `[LPS Sync Push Warning] Colunas extras de CRM não detectadas em public.athletes para "${athlete.name}". Executando fallback para colunas básicas:`,
+          error.message
+        );
+        const corePayload = {
+          name: athlete.name,
+          email: athlete.email,
+          status: athlete.status,
+        };
+        const { error: fallbackErr } = await withSyncTimeout(
+          supabase.from("athletes").update(corePayload).eq("id", athlete.id),
+          10000,
+          `UPDATE (fallback) public.athletes (${athlete.name})`
+        );
+        if (fallbackErr && !isMissingTableError(fallbackErr)) {
+          console.error(
+            `[LPS Sync Push Error] Falha completa no UPDATE (fallback) public.athletes:`,
+            fallbackErr
+          );
+          throw fallbackErr;
         }
-      );
-      throw error;
+        return;
+      }
+
+      if (!isMissingTableError(error)) {
+        console.error(
+          `[LPS Sync Push Error] Falha completa do Supabase no UPDATE public.athletes (${athlete.name} / ${athlete.id}):`,
+          {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+          }
+        );
+        throw error;
+      }
     }
     return;
   }

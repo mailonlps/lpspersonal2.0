@@ -19,8 +19,10 @@ export const INACTIVE_RETENTION_DAYS = 160;
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
 const LOCAL_CRM_EXTRAS_KEY = "lps_athlete_crm_extras";
 
-// Colunas reais existentes na tabela public.athletes do Supabase (zero 400/42703 errors)
-const ATHLETE_SELECT = "id, name, email, status, created_at";
+// Colunas de CRM na tabela public.athletes do Supabase (com suporte a fallback caso a migração ainda não tenha sido aplicada)
+const ATHLETE_FULL_SELECT =
+  "id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at";
+const ATHLETE_CORE_SELECT = "id, name, email, status, created_at";
 
 interface LocalCrmExtras {
   telefone?: string | null;
@@ -336,6 +338,43 @@ function mapRowToAthleteRecord(
   const status: AthleteStatus =
     row.status === "inativo" ? "inativo" : "ativo";
 
+  const telefone = hasRemoteTelefone
+    ? (row.telefone ? String(row.telefone) : null)
+    : (localExtras?.telefone ?? null);
+
+  const objetivo = hasRemoteObjetivo
+    ? (row.objetivo ? String(row.objetivo) : null)
+    : (localExtras?.objetivo ?? null);
+
+  const tags = hasRemoteTags
+    ? normalizeTags(row.tags)
+    : normalizeTags(localExtras?.tags);
+
+  const observacoes_medicas = hasRemoteObs
+    ? (row.observacoes_medicas ? String(row.observacoes_medicas) : null)
+    : (localExtras?.observacoes_medicas ?? null);
+
+  const inativado_em = hasRemoteInativado
+    ? (row.inativado_em ? String(row.inativado_em) : null)
+    : (localExtras?.inativado_em ?? null);
+
+  // Reconcilia o cache de extras local com os dados vindos do Supabase
+  if (
+    hasRemoteTelefone ||
+    hasRemoteObjetivo ||
+    hasRemoteTags ||
+    hasRemoteObs ||
+    hasRemoteInativado
+  ) {
+    upsertLocalCrmExtras(id, {
+      telefone,
+      objetivo,
+      tags,
+      observacoes_medicas,
+      inativado_em,
+    });
+  }
+
   return {
     id,
     trainer_id: String(row.trainer_id ?? ""),
@@ -343,29 +382,11 @@ function mapRowToAthleteRecord(
     email: String(row.email ?? ""),
     status,
     created_at: String(row.created_at ?? new Date().toISOString()),
-    telefone: hasRemoteTelefone
-      ? row.telefone
-        ? String(row.telefone)
-        : null
-      : (localExtras?.telefone ?? null),
-    objetivo: hasRemoteObjetivo
-      ? row.objetivo
-        ? String(row.objetivo)
-        : null
-      : (localExtras?.objetivo ?? null),
-    tags: hasRemoteTags
-      ? normalizeTags(row.tags)
-      : normalizeTags(localExtras?.tags),
-    observacoes_medicas: hasRemoteObs
-      ? row.observacoes_medicas
-        ? String(row.observacoes_medicas)
-        : null
-      : (localExtras?.observacoes_medicas ?? null),
-    inativado_em: hasRemoteInativado
-      ? row.inativado_em
-        ? String(row.inativado_em)
-        : null
-      : (localExtras?.inativado_em ?? null),
+    telefone,
+    objetivo,
+    tags,
+    observacoes_medicas,
+    inativado_em,
   };
 }
 
@@ -488,14 +509,40 @@ export async function fetchAllAthletesFromSupabase(options?: {
         return cachedFromLocal;
       }
 
-      // 2. Query única limpa com as colunas reais da tabela public.athletes
-      const { data: rows, error } = await supabase
+      // 2. Query com as colunas completas de CRM da tabela public.athletes
+      let rows: unknown[] | null = null;
+      let queryError: { code?: string; message: string } | null = null;
+
+      const fullRes = await supabase
         .from("athletes")
-        .select(ATHLETE_SELECT)
+        .select(ATHLETE_FULL_SELECT)
         .order("created_at", { ascending: false });
 
-      if (error) {
-        console.warn("[LPS Athletes] Erro no GET /rest/v1/athletes:", error.message);
+      if (fullRes.error) {
+        if (isMissingColumnOrSchemaError(fullRes.error)) {
+          console.warn(
+            "[LPS Athletes] Colunas extras de CRM não detectadas em public.athletes. Executando fallback para colunas básicas:",
+            fullRes.error.message
+          );
+          const coreRes = await supabase
+            .from("athletes")
+            .select(ATHLETE_CORE_SELECT)
+            .order("created_at", { ascending: false });
+
+          if (coreRes.error) {
+            queryError = coreRes.error;
+          } else {
+            rows = coreRes.data;
+          }
+        } else {
+          queryError = fullRes.error;
+        }
+      } else {
+        rows = fullRes.data;
+      }
+
+      if (queryError || !rows) {
+        console.warn("[LPS Athletes] Erro no GET /rest/v1/athletes:", queryError?.message);
         inMemoryAthletesCache = cachedFromLocal;
         return cachedFromLocal;
       }
