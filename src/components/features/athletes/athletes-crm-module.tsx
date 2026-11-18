@@ -37,9 +37,11 @@ import {
   ATHLETES_UPDATED_EVENT,
   INACTIVE_RETENTION_DAYS,
   archiveAthleteInSupabase,
+  areAthleteListsEqual,
   buildCleanWhatsAppUrl,
   calculateInactiveDaysRemaining,
   calculateDaysUntilPermanentDeletion,
+  deduplicateAndSortAthletes,
   deleteAthletePermanentlyFromSupabase,
   fetchAllAthletesFromSupabase,
   formatDatePtBr,
@@ -227,10 +229,17 @@ export function AthletesCrmModule({
 }: AthletesCrmModuleProps) {
   const router = useRouter();
   const athleteSelection = useAthleteSelection();
+  const athleteSelectionRef = useRef(athleteSelection);
+
+  useEffect(() => {
+    athleteSelectionRef.current = athleteSelection;
+  }, [athleteSelection]);
 
   const [athletes, setAthletes] = useState<AthleteRecord[]>(() => {
-    if (initialAthletes && initialAthletes.length > 0) return initialAthletes;
-    return readCachedAthletesSync();
+    if (initialAthletes && initialAthletes.length > 0) {
+      return deduplicateAndSortAthletes(initialAthletes);
+    }
+    return deduplicateAndSortAthletes(readCachedAthletesSync());
   });
   const [isLoading, setIsLoading] = useState<boolean>(
     initialAthletes.length === 0
@@ -313,45 +322,69 @@ export function AthletesCrmModule({
     }
   }
 
-  // Hydrate full list com estratégia Offline-First (Dexie local primeiro, depois Supabase)
-  const syncAthletes = useCallback(async () => {
-    // 1. Leitura imediata do cache local Dexie (zero delay)
-    const localCached = await getOfflineAthletes("all").catch(() => []);
-    if (localCached.length > 0) {
-      setAthletes((prev) => (prev.length === 0 ? localCached : prev));
-      setIsLoading(false);
-    }
-
-    // 2. Sincronização em segundo plano com o Supabase
-    try {
-      const remote = await fetchAllAthletesFromSupabase();
-      if (remote.length > 0 || initialAthletes.length === 0) {
-        setAthletes(remote);
-        const activeOnly = remote.filter((a) => a.status === "ativo");
-        athleteSelection?.setAthletes(activeOnly);
-        notifyAthletesUpdated(activeOnly.length);
-      }
-    } catch (err) {
-      console.warn("[CRM Sync] Executando em modo offline:", err);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [athleteSelection, initialAthletes.length]);
-
+  // Hydrate inicial (montagem única) com leitura Dexie imediata + 1 fetch Supabase
   useEffect(() => {
-    void syncAthletes();
+    let isMounted = true;
 
-    function handleOnline() {
-      void flushOfflineQueueToSupabase().then(() => {
-        void syncAthletes();
+    async function initAthletes() {
+      // 1. Leitura imediata do cache local Dexie (zero delay)
+      const localCached = await getOfflineAthletes("all").catch(() => []);
+      if (isMounted && localCached.length > 0) {
+        const dedupedLocal = deduplicateAndSortAthletes(localCached);
+        setAthletes((prev) => (prev.length === 0 ? dedupedLocal : prev));
+        setIsLoading(false);
+      }
+
+      // 2. Fetch remoto Supabase único com trava de concorrência e cooldown
+      try {
+        const remote = await fetchAllAthletesFromSupabase();
+        if (isMounted && remote.length > 0) {
+          const dedupedRemote = deduplicateAndSortAthletes(remote);
+          setAthletes((prev) => {
+            if (areAthleteListsEqual(prev, dedupedRemote)) return prev;
+            return dedupedRemote;
+          });
+
+          const activeOnly = dedupedRemote.filter((a) => a.status === "ativo");
+          const currentActive = athleteSelectionRef.current?.athletes ?? [];
+          if (!areAthleteListsEqual(currentActive, activeOnly)) {
+            athleteSelectionRef.current?.setAthletes(activeOnly);
+          }
+        }
+      } catch (err) {
+        console.warn("[CRM Sync] Executando em modo offline:", err);
+      } finally {
+        if (isMounted) setIsLoading(false);
+      }
+    }
+
+    void initAthletes();
+
+    // Listener para mutações locais disparadas por modais/slide-over: lê APENAS do IndexedDB (zero fetch remoto)
+    function handleAthletesUpdated() {
+      void getOfflineAthletes("all").then((data) => {
+        if (isMounted && data.length > 0) {
+          const deduped = deduplicateAndSortAthletes(data);
+          setAthletes((prev) => {
+            if (areAthleteListsEqual(prev, deduped)) return prev;
+            return deduped;
+          });
+        }
       });
     }
 
-    function handleAthletesUpdated() {
-      void getOfflineAthletes("all").then((data) => {
-        if (data.length > 0) {
-          setAthletes(data);
-        }
+    // Listener de reconexão de rede
+    function handleOnline() {
+      void flushOfflineQueueToSupabase().then(() => {
+        void fetchAllAthletesFromSupabase({ forceRefresh: true }).then((remote) => {
+          if (isMounted && remote.length > 0) {
+            const dedupedRemote = deduplicateAndSortAthletes(remote);
+            setAthletes((prev) => {
+              if (areAthleteListsEqual(prev, dedupedRemote)) return prev;
+              return dedupedRemote;
+            });
+          }
+        });
       });
     }
 
@@ -359,18 +392,20 @@ export function AthletesCrmModule({
     window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
 
     return () => {
+      isMounted = false;
       window.removeEventListener("online", handleOnline);
       window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
     };
-  }, [syncAthletes]);
+  }, []); // Dependência vazia: executa EXATAMENTE UMA VEZ na montagem!
 
   const broadcastActiveList = useCallback(
     (nextFullList: AthleteRecord[]) => {
-      const activeOnly = nextFullList.filter((item) => item.status === "ativo");
-      athleteSelection?.setAthletes(activeOnly);
+      const deduped = deduplicateAndSortAthletes(nextFullList);
+      const activeOnly = deduped.filter((item) => item.status === "ativo");
+      athleteSelectionRef.current?.setAthletes(activeOnly);
       notifyAthletesUpdated(activeOnly.length);
     },
-    [athleteSelection]
+    []
   );
 
   // Derived lists & counts

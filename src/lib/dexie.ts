@@ -671,45 +671,26 @@ async function flushSingleAthleteMutation(
   const athlete = item.athleteSnapshot;
   if (!athlete) return;
 
+  // Utiliza estritamente as colunas reais da tabela public.athletes para evitar erros HTTP 400
   if (item.mutationType === "athlete_create") {
+    const payload: Record<string, unknown> = {
+      id: athlete.id,
+      name: athlete.name,
+      email: athlete.email,
+      status: athlete.status,
+    };
+    if (athlete.trainer_id) {
+      payload.trainer_id = athlete.trainer_id;
+    }
+
     const { error } = await withSyncTimeout(
-      supabase.from("athletes").upsert(
-        {
-          id: athlete.id,
-          name: athlete.name,
-          email: athlete.email,
-          status: athlete.status,
-          telefone: athlete.telefone ?? null,
-          objetivo: athlete.objetivo ?? null,
-          tags: athlete.tags ?? [],
-          observacoes_medicas: athlete.observacoes_medicas ?? null,
-          inativado_em: athlete.inativado_em ?? null,
-        },
-        { onConflict: "id" }
-      ),
+      supabase.from("athletes").upsert(payload, { onConflict: "id" }),
       10000,
       `UPSERT public.athletes (${athlete.name})`
     );
 
-    if (error) {
-      if (isSchemaOrMissingColumnError(error)) {
-        const { error: coreErr } = await withSyncTimeout(
-          supabase.from("athletes").upsert(
-            {
-              id: athlete.id,
-              name: athlete.name,
-              email: athlete.email,
-              status: athlete.status,
-            },
-            { onConflict: "id" }
-          ),
-          8000,
-          `UPSERT core public.athletes (${athlete.name})`
-        );
-        if (coreErr && !isMissingTableError(coreErr)) throw coreErr;
-      } else if (!isMissingTableError(error)) {
-        throw error;
-      }
+    if (error && !isMissingTableError(error)) {
+      throw error;
     }
     return;
   }
@@ -723,11 +704,6 @@ async function flushSingleAthleteMutation(
       name: athlete.name,
       email: athlete.email,
       status: athlete.status,
-      telefone: athlete.telefone ?? null,
-      objetivo: athlete.objetivo ?? null,
-      tags: athlete.tags ?? [],
-      observacoes_medicas: athlete.observacoes_medicas ?? null,
-      inativado_em: athlete.inativado_em ?? null,
     };
 
     const { error } = await withSyncTimeout(
@@ -736,24 +712,8 @@ async function flushSingleAthleteMutation(
       `UPDATE public.athletes (${athlete.name})`
     );
 
-    if (error) {
-      if (isSchemaOrMissingColumnError(error)) {
-        const { error: coreErr } = await withSyncTimeout(
-          supabase
-            .from("athletes")
-            .update({
-              name: athlete.name,
-              email: athlete.email,
-              status: athlete.status,
-            })
-            .eq("id", athlete.id),
-          8000,
-          `UPDATE core public.athletes (${athlete.name})`
-        );
-        if (coreErr && !isMissingTableError(coreErr)) throw coreErr;
-      } else if (!isMissingTableError(error)) {
-        throw error;
-      }
+    if (error && !isMissingTableError(error)) {
+      throw error;
     }
     return;
   }

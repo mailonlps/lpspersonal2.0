@@ -19,9 +19,8 @@ export const INACTIVE_RETENTION_DAYS = 160;
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
 const LOCAL_CRM_EXTRAS_KEY = "lps_athlete_crm_extras";
 
-const FULL_ATHLETE_SELECT =
-  "id, trainer_id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at";
-const CORE_ATHLETE_SELECT = "id, name, email, status, created_at";
+// Colunas reais existentes na tabela public.athletes do Supabase (zero 400 errors)
+const ATHLETE_SELECT = "id, trainer_id, name, email, status, created_at";
 
 interface LocalCrmExtras {
   telefone?: string | null;
@@ -371,50 +370,138 @@ function mapRowToAthleteRecord(
 }
 
 /**
- * Busca TODOS os alunos (ativos e inativos/arquivados) com estratégia Offline-First:
- * 1. Lê do cache local (Dexie/IndexedDB + localStorage) imediatamente (zero delay).
- * 2. Em segundo plano (se online), reconcilia com o Supabase sem sobrescrever mutações locais pendentes.
+ * Deduplica estritamente por id utilizando um Map e aplica ordenação determinística:
+ * 1. created_at decrescente (mais recentes primeiro)
+ * 2. Desempate por name (alfabético pt-BR)
+ * 3. Desempate final por id
  */
-export async function fetchAllAthletesFromSupabase(): Promise<AthleteRecord[]> {
-  const supabase = createClient();
-  const extrasMap = readLocalCrmExtrasMap();
-
-  // 1. Carrega imediatamente do Dexie ou fallback local
-  const cachedFromDexie = await getOfflineAthletes("all").catch(() => []);
-  const cachedFromLocal =
-    cachedFromDexie.length > 0 ? cachedFromDexie : readLocalFallbackAthletes();
-
-  const isOnline =
-    typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
-
-  if (!supabase || !isOnline) {
-    return cachedFromLocal;
+export function deduplicateAndSortAthletes(
+  athletes: AthleteRecord[]
+): AthleteRecord[] {
+  const map = new Map<string, AthleteRecord>();
+  for (const a of athletes) {
+    if (!a || !a.id) continue;
+    const existing = map.get(a.id);
+    if (!existing) {
+      map.set(a.id, a);
+    } else {
+      map.set(a.id, {
+        ...existing,
+        ...a,
+        telefone: a.telefone ?? existing.telefone ?? null,
+        objetivo: a.objetivo ?? existing.objetivo ?? null,
+        tags:
+          a.tags && a.tags.length > 0
+            ? a.tags
+            : (existing.tags ?? []),
+        observacoes_medicas:
+          a.observacoes_medicas ?? existing.observacoes_medicas ?? null,
+        inativado_em: a.inativado_em ?? existing.inativado_em ?? null,
+      });
+    }
   }
 
-  // 2. Tenta sincronizar a fila offline antes da leitura remota
-  void flushOfflineQueueToSupabase().catch(() => {});
+  return Array.from(map.values()).sort((a, b) => {
+    const timeA = new Date(a.created_at || 0).getTime();
+    const timeB = new Date(b.created_at || 0).getTime();
+    if (timeB !== timeA) return timeB - timeA;
+    const nameComp = (a.name || "").localeCompare(b.name || "", "pt-BR", {
+      sensitivity: "base",
+    });
+    if (nameComp !== 0) return nameComp;
+    return a.id.localeCompare(b.id);
+  });
+}
 
-  try {
-    const { data: rows, error } = await supabase
-      .from("athletes")
-      .select(FULL_ATHLETE_SELECT)
-      .order("created_at", { ascending: false });
+/**
+ * Compara duas listas de atletas para evitar re-renderizações e loops infinitos no React.
+ */
+export function areAthleteListsEqual(
+  listA: AthleteRecord[],
+  listB: AthleteRecord[]
+): boolean {
+  if (listA === listB) return true;
+  if (!listA || !listB) return false;
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i++) {
+    const a = listA[i];
+    const b = listB[i];
+    if (
+      a.id !== b.id ||
+      a.status !== b.status ||
+      a.name !== b.name ||
+      a.email !== b.email ||
+      a.telefone !== b.telefone ||
+      a.objetivo !== b.objetivo ||
+      a.inativado_em !== b.inativado_em ||
+      a.observacoes_medicas !== b.observacoes_medicas ||
+      (a.tags?.join(",") ?? "") !== (b.tags?.join(",") ?? "")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
-    let rawList: Record<string, unknown>[] = [];
-    if (!error && Array.isArray(rows)) {
-      rawList = rows as Record<string, unknown>[];
-    } else if (isMissingColumnOrSchemaError(error)) {
-      const { data: coreRows, error: coreError } = await supabase
+let inFlightAthletesPromise: Promise<AthleteRecord[]> | null = null;
+let lastFetchTimestamp = 0;
+const REMOTE_FETCH_COOLDOWN_MS = 10000;
+let inMemoryAthletesCache: AthleteRecord[] | null = null;
+
+/**
+ * Busca TODOS os alunos (ativos e inativos/arquivados) com estratégia Offline-First:
+ * 1. Trava de concorrência (in-flight lock) e cooldown de 10s para eliminar API flood / loop.
+ * 2. Query limpa única nas colunas reais da tabela public.athletes (sem erros 400).
+ * 3. Deduplicação estrita por ID e ordenação determinística.
+ * 4. NUNCA dispara eventos globais que forcem re-fetch.
+ */
+export async function fetchAllAthletesFromSupabase(options?: {
+  forceRefresh?: boolean;
+}): Promise<AthleteRecord[]> {
+  const force = Boolean(options?.forceRefresh);
+  const now = Date.now();
+
+  if (inFlightAthletesPromise) {
+    return inFlightAthletesPromise;
+  }
+
+  if (!force && inMemoryAthletesCache && now - lastFetchTimestamp < REMOTE_FETCH_COOLDOWN_MS) {
+    return inMemoryAthletesCache;
+  }
+
+  inFlightAthletesPromise = (async () => {
+    try {
+      const supabase = createClient();
+      const extrasMap = readLocalCrmExtrasMap();
+
+      // 1. Carrega imediatamente do Dexie ou fallback local
+      const cachedFromDexie = await getOfflineAthletes("all").catch(() => []);
+      const cachedFromLocal = deduplicateAndSortAthletes(
+        cachedFromDexie.length > 0 ? cachedFromDexie : readLocalFallbackAthletes()
+      );
+
+      const isOnline =
+        typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
+
+      if (!supabase || !isOnline) {
+        inMemoryAthletesCache = cachedFromLocal;
+        return cachedFromLocal;
+      }
+
+      // 2. Query única limpa com as colunas reais da tabela public.athletes
+      const { data: rows, error } = await supabase
         .from("athletes")
-        .select(CORE_ATHLETE_SELECT)
+        .select(ATHLETE_SELECT)
         .order("created_at", { ascending: false });
 
-      if (!coreError && Array.isArray(coreRows)) {
-        rawList = coreRows as Record<string, unknown>[];
+      if (error) {
+        console.warn("[LPS Athletes] Erro no GET /rest/v1/athletes:", error.message);
+        inMemoryAthletesCache = cachedFromLocal;
+        return cachedFromLocal;
       }
-    }
 
-    if (rawList.length > 0) {
+      const rawList = Array.isArray(rows) ? (rows as Record<string, unknown>[]) : [];
+
       // Reconciliação Offline-First: mutações locais na syncQueue têm precedência (Last-Write-Wins)
       const pendingItems = await lpsOfflineDb.syncQueue
         .toArray()
@@ -427,52 +514,65 @@ export async function fetchAllAthletesFromSupabase(): Promise<AthleteRecord[]> {
       }
 
       const localMap = new Map(cachedFromLocal.map((a) => [a.id, a]));
-      const reconciled: AthleteRecord[] = [];
+      const rawReconciled: AthleteRecord[] = [];
 
       for (const row of rawList) {
         const id = String(row.id);
         const pendingType = pendingMap.get(id);
 
         if (pendingType === "athlete_delete") {
-          // Atleta deletado localmente offline - não ressuscitar da nuvem
           continue;
         }
 
         if (pendingType && localMap.has(id)) {
-          // Preserva o estado otimista com mutações locais pendentes
-          reconciled.push(localMap.get(id)!);
+          rawReconciled.push(localMap.get(id)!);
           localMap.delete(id);
           continue;
         }
 
         const mapped = mapRowToAthleteRecord(row, extrasMap);
-        reconciled.push(mapped);
+        rawReconciled.push(mapped);
         localMap.delete(id);
       }
 
       // Adiciona atletas criados offline que ainda não chegaram à nuvem
       Array.from(localMap.values()).forEach((localAthlete) => {
         if (pendingMap.has(localAthlete.id)) {
-          reconciled.push(localAthlete);
+          rawReconciled.push(localAthlete);
         }
       });
 
-      writeLocalFallbackAthletes(reconciled);
-      void cacheAthletesLocally(reconciled);
-      return reconciled;
-    }
-  } catch (err) {
-    console.error("[LPS Athletes] Erro ao sincronizar atletas com Supabase:", err);
-  }
+      const reconciled = deduplicateAndSortAthletes(rawReconciled);
 
-  return cachedFromLocal;
+      // Só grava no cache local se houver alteração real
+      if (!areAthleteListsEqual(cachedFromLocal, reconciled)) {
+        writeLocalFallbackAthletes(reconciled);
+        void cacheAthletesLocally(reconciled);
+      }
+
+      lastFetchTimestamp = Date.now();
+      inMemoryAthletesCache = reconciled;
+      return reconciled;
+    } catch (err) {
+      console.error("[LPS Athletes] Exceção ao buscar atletas:", err);
+      const fallback = deduplicateAndSortAthletes(readLocalFallbackAthletes());
+      inMemoryAthletesCache = fallback;
+      return fallback;
+    } finally {
+      inFlightAthletesPromise = null;
+    }
+  })();
+
+  return inFlightAthletesPromise;
 }
 
 /**
- * Busca apenas os atletas ATIVOS (utilizado na Sala de Comando e no Flyout Menu) com Offline-First.
+ * Busca apenas os atletas ATIVOS com trava de concorrência e deduplicação.
  */
-export async function fetchAthletesFromSupabase(): Promise<AthleteRecord[]> {
-  const allAthletes = await fetchAllAthletesFromSupabase();
+export async function fetchAthletesFromSupabase(options?: {
+  forceRefresh?: boolean;
+}): Promise<AthleteRecord[]> {
+  const allAthletes = await fetchAllAthletesFromSupabase(options);
   return allAthletes.filter((a) => a.status === "ativo");
 }
 
@@ -528,11 +628,12 @@ export async function createAthleteInSupabase(
     });
 
     const existingLocal = readLocalFallbackAthletes();
-    const updatedLocal = [
+    const updatedLocal = deduplicateAndSortAthletes([
       newRecord,
       ...existingLocal.filter((a) => a.id !== newRecord.id),
-    ];
+    ]);
     writeLocalFallbackAthletes(updatedLocal);
+    inMemoryAthletesCache = updatedLocal;
 
     await putOfflineAthlete(newRecord);
     await enqueueOfflineAthleteMutation({
@@ -629,10 +730,13 @@ export async function updateAthleteInSupabase(
       inativado_em: updatedRecord.inativado_em,
     });
 
-    const nextLocalList = existingList.some((item) => item.id === athleteId)
-      ? existingList.map((item) => (item.id === athleteId ? updatedRecord : item))
-      : [updatedRecord, ...existingList];
+    const nextLocalList = deduplicateAndSortAthletes(
+      existingList.some((item) => item.id === athleteId)
+        ? existingList.map((item) => (item.id === athleteId ? updatedRecord : item))
+        : [updatedRecord, ...existingList]
+    );
     writeLocalFallbackAthletes(nextLocalList);
+    inMemoryAthletesCache = nextLocalList;
 
     await putOfflineAthlete(updatedRecord);
 
@@ -692,8 +796,11 @@ export async function deleteAthletePermanentlyFromSupabase(
     removeLocalCrmExtras(athleteId);
 
     const existingLocal = readLocalFallbackAthletes();
-    const filtered = existingLocal.filter((item) => item.id !== athleteId);
+    const filtered = deduplicateAndSortAthletes(
+      existingLocal.filter((item) => item.id !== athleteId)
+    );
     writeLocalFallbackAthletes(filtered);
+    inMemoryAthletesCache = filtered;
 
     await deleteOfflineAthlete(athleteId);
     await enqueueOfflineAthleteMutation({

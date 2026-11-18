@@ -18,6 +18,8 @@ import { MobileHeaderDrawer } from "@/components/features/navigation/mobile-head
 import {
   ATHLETE_SELECTED_EVENT,
   ATHLETES_UPDATED_EVENT,
+  areAthleteListsEqual,
+  deduplicateAndSortAthletes,
   fetchAthletesFromSupabase,
   notifyAthleteSelected,
   readSavedSelectedAthleteId,
@@ -63,7 +65,9 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   const [lastVisibleMode, setLastVisibleMode] =
     useState<VisibleSidebarMode>("expanded");
 
-  const [athletes, setAthletes] = useState<AthleteRecord[]>(initialAthletes);
+  const [athletes, setAthletes] = useState<AthleteRecord[]>(() =>
+    deduplicateAndSortAthletes(initialAthletes)
+  );
   const [selectedAthleteId, setSelectedAthleteId] = useState<string>(() =>
     resolvePreferredAthleteId(initialAthletes)
   );
@@ -71,9 +75,13 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   const refreshAthletes = useCallback(async () => {
     const remoteAthletes = await fetchAthletesFromSupabase();
     if (remoteAthletes.length > 0) {
-      setAthletes(remoteAthletes);
+      const deduped = deduplicateAndSortAthletes(remoteAthletes);
+      setAthletes((prev) => {
+        if (areAthleteListsEqual(prev, deduped)) return prev;
+        return deduped;
+      });
       setSelectedAthleteId((prev) => {
-        const preferred = resolvePreferredAthleteId(remoteAthletes, prev);
+        const preferred = resolvePreferredAthleteId(deduped, prev);
         if (preferred) {
           saveSelectedAthleteId(preferred);
         }
@@ -87,11 +95,11 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
       saveSelectedAthleteId(athleteId);
       setSelectedAthleteId(athleteId);
       if (athleteRecord) {
-        setAthletes((prev) =>
-          prev.some((a) => a.id === athleteRecord.id)
-            ? prev
-            : [athleteRecord, ...prev]
-        );
+        setAthletes((prev) => {
+          const merged = deduplicateAndSortAthletes([athleteRecord, ...prev]);
+          if (areAthleteListsEqual(prev, merged)) return prev;
+          return merged;
+        });
       }
       notifyAthleteSelected(athleteId, athleteRecord);
     },
@@ -102,9 +110,12 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   useEffect(() => {
     const savedId = readSavedSelectedAthleteId();
     if (initialAthletes.length > 0) {
-      setAthletes((prev) => (prev.length === 0 ? initialAthletes : prev));
+      const dedupedInitial = deduplicateAndSortAthletes(initialAthletes);
+      setAthletes((prev) =>
+        prev.length === 0 ? dedupedInitial : areAthleteListsEqual(prev, dedupedInitial) ? prev : dedupedInitial
+      );
       const preferred = resolvePreferredAthleteId(
-        initialAthletes,
+        dedupedInitial,
         savedId || undefined
       );
       if (preferred) {
@@ -130,9 +141,11 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
       }
       if (customEvent.detail?.athlete) {
         const incoming = customEvent.detail.athlete;
-        setAthletes((prev) =>
-          prev.some((a) => a.id === incoming.id) ? prev : [incoming, ...prev]
-        );
+        setAthletes((prev) => {
+          const merged = deduplicateAndSortAthletes([incoming, ...prev]);
+          if (areAthleteListsEqual(prev, merged)) return prev;
+          return merged;
+        });
       }
     }
 
