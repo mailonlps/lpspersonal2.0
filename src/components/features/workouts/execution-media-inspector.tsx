@@ -674,7 +674,7 @@ export function ExecutionMediaInspector({
               className="inline-flex h-9 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-400 transition-colors hover:border-red-900/60 hover:text-red-300"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Remover</span>
+              <span>Remover</span>
             </button>
           ) : null}
         </div>

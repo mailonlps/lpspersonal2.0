@@ -11,6 +11,8 @@ import {
   Layers,
   Link2,
   Minus,
+  Pencil,
+  Play,
   Plus,
   Power,
   Smartphone,
@@ -19,10 +21,12 @@ import {
   Timer,
   TrendingUp,
   UserPlus,
+  Users,
   Zap,
 } from "lucide-react";
 import { AddAthleteModal } from "@/components/features/athletes/add-athlete-modal";
 import { useAthleteSelection } from "@/components/features/navigation/app-shell";
+import { MobileWorkoutEditor } from "@/components/features/workouts/mobile-workout-editor";
 import { WorkoutPrescriptionBuilder } from "@/components/features/workouts/workout-prescription-builder";
 import { EmptyState } from "@/components/ui/empty-state";
 import { GlassCard } from "@/components/ui/glass-card";
@@ -103,6 +107,9 @@ export function SplitWorkspace({
     useState<number>(initialWorkoutsCount);
   const [isLoadingWorkout, setIsLoadingWorkout] = useState<boolean>(false);
   const [previewMobileMode, setPreviewMobileMode] = useState<boolean>(false);
+  const [mobileWorkoutMode, setMobileWorkoutMode] = useState<
+    "execution" | "edit"
+  >("execution");
   const [isAddAthleteModalOpen, setIsAddAthleteModalOpen] =
     useState<boolean>(false);
   const [togglingAthleteId, setTogglingAthleteId] = useState<string | null>(
@@ -487,10 +494,41 @@ export function SplitWorkspace({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Seletor rápido de Atleta no Mobile (Paridade com o Flyout Menu do Desktop) */}
+          {activeAthletes.length > 1 ? (
+            <div className="relative flex items-center lg:hidden">
+              <Users className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-gold" />
+              <select
+                aria-label="Trocar atleta ativo"
+                value={selectedAthleteRecord?.id ?? ""}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  const nextAthlete = activeAthletes.find(
+                    (a) => a.id === nextId
+                  );
+                  if (nextId) {
+                    setSelectedAthleteId(nextId);
+                    saveSelectedAthleteId(nextId);
+                    athleteSelection?.selectAthlete(nextId, nextAthlete);
+                    notifyAthleteSelected(nextId, nextAthlete);
+                  }
+                }}
+                className="h-10 rounded-xl border border-gold/40 bg-zinc-950 pl-8 pr-3 text-xs font-semibold text-zinc-100 focus:border-gold focus:outline-none"
+              >
+                {activeAthletes.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+
           <GoldButton
             variant={previewMobileMode ? "primary" : "secondary"}
             onClick={() => setPreviewMobileMode((prev) => !prev)}
             icon={<Smartphone className="h-4 w-4" />}
+            className="hidden lg:inline-flex"
           >
             {previewMobileMode
               ? "Voltar à Sala de Comando"
@@ -509,7 +547,7 @@ export function SplitWorkspace({
         </div>
       </GlassCard>
 
-      {/* FULL-WIDTH WORKOUT ENGINEERING ("Sala de Comando" 100% Elastic Width, Zero Horizontal Overflow) */}
+      {/* FULL-WIDTH WORKOUT ENGINEERING ("Sala de Comando" 100% Elastic Width, Zero Horizontal Overflow — Desktop Preserved 100%) */}
       <div
         className={cn(
           "flex-1 w-full min-w-0 overflow-x-hidden transition-all duration-300 ease-in-out",
@@ -541,7 +579,7 @@ export function SplitWorkspace({
         )}
       </div>
 
-      {/* MOBILE GYM FLOOR ("Chão de Fábrica") */}
+      {/* MOBILE COMMAND CENTER: Context Switch ("Execução" vs "Edição") + 100% Feature Parity */}
       <div
         id="chao-de-fabrica"
         className={cn(
@@ -553,7 +591,7 @@ export function SplitWorkspace({
           <EmptyState
             icon={Dumbbell}
             size="fat-finger"
-            badgeText="Modo Chão de Fábrica • Mobile"
+            badgeText="Sala de Comando • Mobile"
             title="Nenhum atleta sob a sua gestão"
             description="Ainda não existem alunos registados para operação no ginásio. Toque abaixo para cadastrar o seu primeiro atleta."
             actionLabel="Cadastrar Primeiro Atleta"
@@ -561,7 +599,80 @@ export function SplitWorkspace({
             onAction={() => setIsAddAthleteModalOpen(true)}
           />
         ) : (
-          <GlassCard variant="gold-accent" padding="md" className="space-y-4">
+          <>
+            {/* 1. O Switch de Contexto (Apenas Mobile / Preview Mobile): "Execução" vs "Edição" */}
+            <div
+              role="tablist"
+              aria-label="Modo da Sala de Comando Mobile"
+              className="grid grid-cols-2 gap-1.5 rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-1.5 shadow-lg backdrop-blur-xl"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileWorkoutMode === "execution"}
+                onClick={() => setMobileWorkoutMode("execution")}
+                className={cn(
+                  "relative flex h-11 items-center justify-center gap-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-colors",
+                  mobileWorkoutMode === "execution"
+                    ? "text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {mobileWorkoutMode === "execution" ? (
+                  <motion.span
+                    layoutId="lps-mobile-context-switch-pill"
+                    transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                    className="absolute inset-0 rounded-xl bg-gold shadow-gold-sm"
+                  />
+                ) : null}
+                <Play className="relative z-10 h-3.5 w-3.5" />
+                <span className="relative z-10">Execução</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileWorkoutMode === "edit"}
+                onClick={() => setMobileWorkoutMode("edit")}
+                className={cn(
+                  "relative flex h-11 items-center justify-center gap-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-colors",
+                  mobileWorkoutMode === "edit"
+                    ? "text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                {mobileWorkoutMode === "edit" ? (
+                  <motion.span
+                    layoutId="lps-mobile-context-switch-pill"
+                    transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                    className="absolute inset-0 rounded-xl bg-gold shadow-gold-sm"
+                  />
+                ) : null}
+                <Pencil className="relative z-10 h-3.5 w-3.5" />
+                <span className="relative z-10">Edição</span>
+              </button>
+            </div>
+
+            {mobileWorkoutMode === "edit" ? (
+              <MobileWorkoutEditor
+                athlete={selectedAthleteRecord}
+                allAthletes={activeAthletes}
+                workout={activeWorkout}
+                exercises={exercises}
+                isLoadingWorkout={isLoadingWorkout}
+                onExercisesChange={setExercises}
+                onWorkoutTitleChange={(nextTitle) =>
+                  setActiveWorkout((prev) =>
+                    prev ? { ...prev, title: nextTitle } : prev
+                  )
+                }
+              />
+            ) : (
+              <GlassCard
+                variant="gold-accent"
+                padding="md"
+                className="space-y-4"
+              >
             <div className="flex items-center justify-between">
               <div>
                 <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-gold">
@@ -743,17 +854,28 @@ export function SplitWorkspace({
                 })}
               </div>
             ) : (
-              <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/60 p-6 text-center">
+              <div className="space-y-3 rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/60 p-6 text-center">
                 <p className="text-xs text-zinc-400">
                   Nenhum exercício prescrito ainda para{" "}
                   <strong className="text-zinc-200">
                     {selectedAthleteRecord.name}
                   </strong>
-                  . Adicione exercícios no Construtor Desktop.
+                  . Toque abaixo para montar a ficha no Modo Edição.
                 </p>
+                <GoldButton
+                  type="button"
+                  variant="primary"
+                  icon={<Pencil className="h-4 w-4" />}
+                  onClick={() => setMobileWorkoutMode("edit")}
+                  className="h-10 text-xs"
+                >
+                  Alternar para Modo Edição
+                </GoldButton>
               </div>
             )}
-          </GlassCard>
+              </GlassCard>
+            )}
+          </>
         )}
       </div>
 
