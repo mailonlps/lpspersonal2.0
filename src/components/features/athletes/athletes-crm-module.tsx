@@ -34,17 +34,25 @@ import { GlassCard } from "@/components/ui/glass-card";
 import { GoldButton } from "@/components/ui/gold-button";
 import { LpsPulse } from "@/components/ui/lps-pulse";
 import {
+  ATHLETES_UPDATED_EVENT,
   INACTIVE_RETENTION_DAYS,
   archiveAthleteInSupabase,
   buildCleanWhatsAppUrl,
+  calculateInactiveDaysRemaining,
   calculateDaysUntilPermanentDeletion,
   deleteAthletePermanentlyFromSupabase,
   fetchAllAthletesFromSupabase,
   formatDatePtBr,
+  formatInactiveCountdown,
   notifyAthleteSelected,
   notifyAthletesUpdated,
+  readCachedAthletesSync,
   restoreAthleteInSupabase,
 } from "@/lib/supabase/athletes";
+import {
+  flushOfflineQueueToSupabase,
+  getOfflineAthletes,
+} from "@/lib/dexie";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -220,7 +228,10 @@ export function AthletesCrmModule({
   const router = useRouter();
   const athleteSelection = useAthleteSelection();
 
-  const [athletes, setAthletes] = useState<AthleteRecord[]>(initialAthletes);
+  const [athletes, setAthletes] = useState<AthleteRecord[]>(() => {
+    if (initialAthletes && initialAthletes.length > 0) return initialAthletes;
+    return readCachedAthletesSync();
+  });
   const [isLoading, setIsLoading] = useState<boolean>(
     initialAthletes.length === 0
   );
@@ -302,40 +313,56 @@ export function AthletesCrmModule({
     }
   }
 
-  // Hydrate full list from Supabase on mount (preserving SSR CRM fields if local fallback lacks them)
+  // Hydrate full list com estratégia Offline-First (Dexie local primeiro, depois Supabase)
   const syncAthletes = useCallback(async () => {
-    const remote = await fetchAllAthletesFromSupabase();
-    if (remote.length > 0 || initialAthletes.length === 0) {
-      setAthletes((prev) => {
-        const prevById = new Map(prev.map((item) => [item.id, item]));
-        return remote.map((item) => {
-          const existing = prevById.get(item.id);
-          if (!existing) return item;
-          return {
-            ...item,
-            telefone: item.telefone ?? existing.telefone ?? null,
-            objetivo: item.objetivo ?? existing.objetivo ?? null,
-            tags:
-              item.tags && item.tags.length > 0
-                ? item.tags
-                : (existing.tags ?? []),
-            observacoes_medicas:
-              item.observacoes_medicas ?? existing.observacoes_medicas ?? null,
-            inativado_em: item.inativado_em ?? existing.inativado_em ?? null,
-          };
-        });
-      });
-      const activeOnly = remote.filter((a) => a.status === "ativo");
-      athleteSelection?.setAthletes(activeOnly);
-      notifyAthletesUpdated(activeOnly.length);
+    // 1. Leitura imediata do cache local Dexie (zero delay)
+    const localCached = await getOfflineAthletes("all").catch(() => []);
+    if (localCached.length > 0) {
+      setAthletes((prev) => (prev.length === 0 ? localCached : prev));
+      setIsLoading(false);
     }
-    setIsLoading(false);
+
+    // 2. Sincronização em segundo plano com o Supabase
+    try {
+      const remote = await fetchAllAthletesFromSupabase();
+      if (remote.length > 0 || initialAthletes.length === 0) {
+        setAthletes(remote);
+        const activeOnly = remote.filter((a) => a.status === "ativo");
+        athleteSelection?.setAthletes(activeOnly);
+        notifyAthletesUpdated(activeOnly.length);
+      }
+    } catch (err) {
+      console.warn("[CRM Sync] Executando em modo offline:", err);
+    } finally {
+      setIsLoading(false);
+    }
   }, [athleteSelection, initialAthletes.length]);
 
   useEffect(() => {
     void syncAthletes();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+
+    function handleOnline() {
+      void flushOfflineQueueToSupabase().then(() => {
+        void syncAthletes();
+      });
+    }
+
+    function handleAthletesUpdated() {
+      void getOfflineAthletes("all").then((data) => {
+        if (data.length > 0) {
+          setAthletes(data);
+        }
+      });
+    }
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+    };
+  }, [syncAthletes]);
 
   const broadcastActiveList = useCallback(
     (nextFullList: AthleteRecord[]) => {
@@ -604,8 +631,11 @@ export function AthletesCrmModule({
           const isInactive = athlete.status === "inativo";
           const archivedDate = athlete.inativado_em ?? athlete.created_at;
           const daysRemaining = isInactive
-            ? calculateDaysUntilPermanentDeletion(archivedDate)
+            ? calculateInactiveDaysRemaining(archivedDate)
             : null;
+          const countdownText = isInactive
+            ? formatInactiveCountdown(archivedDate)
+            : "";
           const isBusy = busyAthleteId === athlete.id;
 
           return (
@@ -721,12 +751,15 @@ export function AthletesCrmModule({
                         Arquivado em {formatDatePtBr(archivedDate)}
                       </span>
                     </div>
-                    <p className="mt-0.5 font-bold text-amber-200">
-                      {daysRemaining === 0
-                        ? "Exclusão em 0 dias (iminente)"
-                        : `Exclusão em ${daysRemaining} ${
-                            daysRemaining === 1 ? "dia" : "dias"
-                          }`}
+                    <p
+                      className={cn(
+                        "mt-0.5 font-bold",
+                        daysRemaining !== null && daysRemaining <= 0
+                          ? "text-red-400"
+                          : "text-amber-200"
+                      )}
+                    >
+                      {countdownText}
                     </p>
                   </div>
                 ) : null}
@@ -845,8 +878,11 @@ export function AthletesCrmModule({
                 );
                 const archivedDate = athlete.inativado_em ?? athlete.created_at;
                 const daysRemaining = isInactiveTab
-                  ? calculateDaysUntilPermanentDeletion(archivedDate)
+                  ? calculateInactiveDaysRemaining(archivedDate)
                   : null;
+                const countdownText = isInactiveTab
+                  ? formatInactiveCountdown(archivedDate)
+                  : "";
                 const isBusy = busyAthleteId === athlete.id;
 
                 return (
@@ -925,12 +961,15 @@ export function AthletesCrmModule({
                           <p className="text-zinc-400">
                             Arquivado em {formatDatePtBr(archivedDate)}
                           </p>
-                          <p className="mt-0.5 font-bold text-amber-300">
-                            {daysRemaining === 0
-                              ? "Exclusão em 0 dias (iminente)"
-                              : `Exclusão em ${daysRemaining} ${
-                                  daysRemaining === 1 ? "dia" : "dias"
-                                }`}
+                          <p
+                            className={cn(
+                              "mt-0.5 font-bold",
+                              daysRemaining !== null && daysRemaining <= 0
+                                ? "text-red-400"
+                                : "text-amber-300"
+                            )}
+                          >
+                            {countdownText}
                           </p>
                         </div>
                       </td>

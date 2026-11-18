@@ -25,8 +25,10 @@ import {
 import { GoldButton } from "@/components/ui/gold-button";
 import {
   buildCleanWhatsAppUrl,
+  calculateInactiveDaysRemaining,
   calculateDaysUntilPermanentDeletion,
   formatDatePtBr,
+  formatInactiveCountdown,
 } from "@/lib/supabase/athletes";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
@@ -83,8 +85,11 @@ export function AthleteProfileSlideover({
   const isInactive = athlete?.status === "inativo";
   const archivedDate = athlete?.inativado_em ?? athlete?.created_at ?? null;
   const daysRemaining = isInactive
-    ? calculateDaysUntilPermanentDeletion(archivedDate)
+    ? calculateInactiveDaysRemaining(archivedDate)
     : null;
+  const countdownText = isInactive
+    ? formatInactiveCountdown(archivedDate)
+    : "";
 
   return (
     <AnimatePresence>
@@ -250,15 +255,19 @@ export function AthleteProfileSlideover({
                     <div className="space-y-0.5 text-xs">
                       <p className="font-semibold text-amber-200">
                         Arquivado em {formatDatePtBr(archivedDate)} •{" "}
-                        {daysRemaining === 0
-                          ? "Exclusão automática iminente"
-                          : `Exclusão em ${daysRemaining} ${
-                              daysRemaining === 1 ? "dia" : "dias"
-                            }`}
+                        <span
+                          className={cn(
+                            daysRemaining !== null && daysRemaining <= 0
+                              ? "text-red-400 font-bold"
+                              : "text-amber-200"
+                          )}
+                        >
+                          {countdownText}
+                        </span>
                       </p>
                       <p className="text-amber-300/80">
                         Política de retenção: alunos inativos há mais de 160
-                        dias são removidos definitivamente pelo rotina
+                        dias são removidos definitivamente pela rotina
                         automatizada.
                       </p>
                     </div>

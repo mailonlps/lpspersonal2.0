@@ -1,4 +1,13 @@
-import { cacheAthletesLocally } from "@/lib/dexie";
+import {
+  cacheAthletesLocally,
+  deleteOfflineAthlete,
+  enqueueOfflineAthleteMutation,
+  flushOfflineQueueToSupabase,
+  getOfflineAthleteById,
+  getOfflineAthletes,
+  putOfflineAthlete,
+  lpsOfflineDb,
+} from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
 import type { AthleteRecord, AthleteStatus } from "@/types/lps";
 
@@ -62,9 +71,11 @@ export function buildCleanWhatsAppUrl(phone?: string | null): string | null {
 }
 
 /**
- * Calcula quantos dias faltam para a exclusão definitiva automática (política de 160 dias).
+ * Calcula dinamicamente os dias restantes para exclusão definitiva:
+ * 160 - (Data Atual - Data de Arquivamento).
+ * Se os dias restantes chegarem a 0 ou menos, exibe "Pronto para exclusão".
  */
-export function calculateDaysUntilPermanentDeletion(
+export function calculateInactiveDaysRemaining(
   inativadoEm?: string | null,
   retentionDays: number = INACTIVE_RETENTION_DAYS
 ): number {
@@ -74,7 +85,35 @@ export function calculateDaysUntilPermanentDeletion(
 
   const msPerDay = 1000 * 60 * 60 * 24;
   const elapsedDays = Math.floor((Date.now() - archivedTime) / msPerDay);
-  return Math.max(0, retentionDays - Math.max(0, elapsedDays));
+  return retentionDays - elapsedDays;
+}
+
+/**
+ * Retorna o texto formatado da contagem regressiva para alunos inativos.
+ * Se os dias restantes chegarem a 0 ou menos, retorna "Pronto para exclusão".
+ */
+export function formatInactiveCountdown(
+  inativadoEm?: string | null,
+  retentionDays: number = INACTIVE_RETENTION_DAYS
+): string {
+  const remaining = calculateInactiveDaysRemaining(inativadoEm, retentionDays);
+  if (remaining <= 0) {
+    return "Pronto para exclusão";
+  }
+  if (remaining === 1) {
+    return "Exclusão em 1 dia";
+  }
+  return `Exclusão em ${remaining} dias`;
+}
+
+/**
+ * Mantido para retrocompatibilidade com componentes existentes.
+ */
+export function calculateDaysUntilPermanentDeletion(
+  inativadoEm?: string | null,
+  retentionDays: number = INACTIVE_RETENTION_DAYS
+): number {
+  return calculateInactiveDaysRemaining(inativadoEm, retentionDays);
 }
 
 export function formatDatePtBr(isoDate?: string | null): string {
@@ -130,11 +169,12 @@ export function resolvePreferredAthleteId(
   return activeList[0]?.id ?? "";
 }
 
-export function notifyAthletesUpdated(activeCount: number) {
+export function notifyAthletesUpdated(activeCount?: number) {
   if (typeof window === "undefined") return;
+  const count = typeof activeCount === "number" ? activeCount : 0;
   window.dispatchEvent(
     new CustomEvent<{ count: number }>(ATHLETES_UPDATED_EVENT, {
-      detail: { count: activeCount },
+      detail: { count },
     })
   );
 }
@@ -155,7 +195,7 @@ export function notifyAthleteSelected(
   );
 }
 
-function readLocalFallbackAthletes(): AthleteRecord[] {
+export function readLocalFallbackAthletes(): AthleteRecord[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(LOCAL_ATHLETES_KEY);
@@ -165,6 +205,10 @@ function readLocalFallbackAthletes(): AthleteRecord[] {
   } catch {
     return [];
   }
+}
+
+export function readCachedAthletesSync(): AthleteRecord[] {
+  return readLocalFallbackAthletes();
 }
 
 function writeLocalFallbackAthletes(athletes: AthleteRecord[]): void {
@@ -327,15 +371,28 @@ function mapRowToAthleteRecord(
 }
 
 /**
- * Busca TODOS os alunos (ativos e inativos/arquivados) no Supabase para o módulo CRM.
+ * Busca TODOS os alunos (ativos e inativos/arquivados) com estratégia Offline-First:
+ * 1. Lê do cache local (Dexie/IndexedDB + localStorage) imediatamente (zero delay).
+ * 2. Em segundo plano (se online), reconcilia com o Supabase sem sobrescrever mutações locais pendentes.
  */
 export async function fetchAllAthletesFromSupabase(): Promise<AthleteRecord[]> {
   const supabase = createClient();
   const extrasMap = readLocalCrmExtrasMap();
 
-  if (!supabase) {
-    return readLocalFallbackAthletes();
+  // 1. Carrega imediatamente do Dexie ou fallback local
+  const cachedFromDexie = await getOfflineAthletes("all").catch(() => []);
+  const cachedFromLocal =
+    cachedFromDexie.length > 0 ? cachedFromDexie : readLocalFallbackAthletes();
+
+  const isOnline =
+    typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
+
+  if (!supabase || !isOnline) {
+    return cachedFromLocal;
   }
+
+  // 2. Tenta sincronizar a fila offline antes da leitura remota
+  void flushOfflineQueueToSupabase().catch(() => {});
 
   try {
     const { data: rows, error } = await supabase
@@ -343,118 +400,96 @@ export async function fetchAllAthletesFromSupabase(): Promise<AthleteRecord[]> {
       .select(FULL_ATHLETE_SELECT)
       .order("created_at", { ascending: false });
 
+    let rawList: Record<string, unknown>[] = [];
     if (!error && Array.isArray(rows)) {
-      const mapped = rows.map((row) =>
-        mapRowToAthleteRecord(row as Record<string, unknown>, extrasMap)
-      );
-      writeLocalFallbackAthletes(mapped);
-      void cacheAthletesLocally(mapped);
-      return mapped;
-    }
-
-    if (isMissingColumnOrSchemaError(error)) {
+      rawList = rows as Record<string, unknown>[];
+    } else if (isMissingColumnOrSchemaError(error)) {
       const { data: coreRows, error: coreError } = await supabase
         .from("athletes")
         .select(CORE_ATHLETE_SELECT)
         .order("created_at", { ascending: false });
 
       if (!coreError && Array.isArray(coreRows)) {
-        const mapped = coreRows.map((row) =>
-          mapRowToAthleteRecord(row as Record<string, unknown>, extrasMap)
-        );
-        writeLocalFallbackAthletes(mapped);
-        void cacheAthletesLocally(mapped);
-        return mapped;
+        rawList = coreRows as Record<string, unknown>[];
       }
     }
+
+    if (rawList.length > 0) {
+      // Reconciliação Offline-First: mutações locais na syncQueue têm precedência (Last-Write-Wins)
+      const pendingItems = await lpsOfflineDb.syncQueue
+        .toArray()
+        .catch(() => []);
+      const pendingMap = new Map<string, string>();
+      for (const p of pendingItems) {
+        if (p.mutationType.startsWith("athlete_") && p.athleteId) {
+          pendingMap.set(p.athleteId, p.mutationType);
+        }
+      }
+
+      const localMap = new Map(cachedFromLocal.map((a) => [a.id, a]));
+      const reconciled: AthleteRecord[] = [];
+
+      for (const row of rawList) {
+        const id = String(row.id);
+        const pendingType = pendingMap.get(id);
+
+        if (pendingType === "athlete_delete") {
+          // Atleta deletado localmente offline - não ressuscitar da nuvem
+          continue;
+        }
+
+        if (pendingType && localMap.has(id)) {
+          // Preserva o estado otimista com mutações locais pendentes
+          reconciled.push(localMap.get(id)!);
+          localMap.delete(id);
+          continue;
+        }
+
+        const mapped = mapRowToAthleteRecord(row, extrasMap);
+        reconciled.push(mapped);
+        localMap.delete(id);
+      }
+
+      // Adiciona atletas criados offline que ainda não chegaram à nuvem
+      Array.from(localMap.values()).forEach((localAthlete) => {
+        if (pendingMap.has(localAthlete.id)) {
+          reconciled.push(localAthlete);
+        }
+      });
+
+      writeLocalFallbackAthletes(reconciled);
+      void cacheAthletesLocally(reconciled);
+      return reconciled;
+    }
   } catch (err) {
-    console.error("[LPS Athletes] Erro ao buscar todos os atletas:", err);
+    console.error("[LPS Athletes] Erro ao sincronizar atletas com Supabase:", err);
   }
 
-  const localFallback = readLocalFallbackAthletes();
-  if (localFallback.length > 0) {
-    void cacheAthletesLocally(localFallback);
-  }
-  return localFallback;
+  return cachedFromLocal;
 }
 
 /**
- * Busca apenas os atletas ATIVOS (utilizado na Sala de Comando e no Flyout Menu).
+ * Busca apenas os atletas ATIVOS (utilizado na Sala de Comando e no Flyout Menu) com Offline-First.
  */
 export async function fetchAthletesFromSupabase(): Promise<AthleteRecord[]> {
-  const supabase = createClient();
-  const extrasMap = readLocalCrmExtrasMap();
-
-  if (!supabase) {
-    return readLocalFallbackAthletes().filter((a) => a.status === "ativo");
-  }
-
-  try {
-    const { data: rows, error } = await supabase
-      .from("athletes")
-      .select(FULL_ATHLETE_SELECT)
-      .eq("status", "ativo")
-      .order("created_at", { ascending: false });
-
-    if (!error && Array.isArray(rows)) {
-      const mapped = rows.map((row) =>
-        mapRowToAthleteRecord(row as Record<string, unknown>, extrasMap)
-      );
-      void cacheAthletesLocally(mapped);
-      return mapped;
-    }
-
-    if (isMissingColumnOrSchemaError(error)) {
-      const { data: coreRows, error: coreError } = await supabase
-        .from("athletes")
-        .select(CORE_ATHLETE_SELECT)
-        .eq("status", "ativo")
-        .order("created_at", { ascending: false });
-
-      if (!coreError && Array.isArray(coreRows)) {
-        const mapped = coreRows.map((row) =>
-          mapRowToAthleteRecord(row as Record<string, unknown>, extrasMap)
-        );
-        void cacheAthletesLocally(mapped);
-        return mapped;
-      }
-    }
-  } catch (err) {
-    console.error("[LPS Athletes] Erro ao buscar atletas no Supabase:", err);
-  }
-
-  const localFallback = readLocalFallbackAthletes().filter(
-    (a) => a.status === "ativo"
-  );
-  if (localFallback.length > 0) {
-    void cacheAthletesLocally(localFallback);
-  }
-  return localFallback;
+  const allAthletes = await fetchAllAthletesFromSupabase();
+  return allAthletes.filter((a) => a.status === "ativo");
 }
 
 export async function createAthleteInSupabase(
   input: AthleteMutationInput
 ): Promise<{ data: AthleteRecord | null; error: string | null }> {
-  const supabase = createClient();
-  if (!supabase) {
-    return {
-      data: null,
-      error:
-        "Cliente Supabase não inicializado. Verifique o ficheiro .env.local.",
-    };
-  }
-
   try {
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
+    const supabase = createClient();
+    let trainerId = "";
 
-    if (authError || !user) {
-      return {
-        data: null,
-        error: "Sessão expirada. Faça login novamente para cadastrar atletas.",
-      };
+    if (supabase) {
+      try {
+        const session = (await supabase.auth.getSession()).data.session;
+        trainerId = session?.user?.id ?? "";
+      } catch {
+        // Modo offline
+      }
     }
 
     const trimmedName = input.name.trim();
@@ -464,136 +499,58 @@ export async function createAthleteInSupabase(
     const cleanTags = normalizeTags(input.tags);
     const trimmedMedical = input.observacoes_medicas?.trim() || null;
 
-    // 1. Tentativa completa com todas as colunas CRM
-    const { data: insertedRow, error: insertError } = await supabase
-      .from("athletes")
-      .insert({
-        name: trimmedName,
-        email: trimmedEmail,
-        status: "ativo",
-        telefone: trimmedPhone,
-        objetivo: trimmedGoal,
-        tags: cleanTags,
-        observacoes_medicas: trimmedMedical,
-        inativado_em: null,
-      })
-      .select(FULL_ATHLETE_SELECT)
-      .single();
+    const generatedId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `ath-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
-    if (!insertError && insertedRow) {
-      const record = mapRowToAthleteRecord(
-        insertedRow as Record<string, unknown>,
-        readLocalCrmExtrasMap()
-      );
-      upsertLocalCrmExtras(record.id, {
-        telefone: trimmedPhone,
-        objetivo: trimmedGoal,
-        tags: cleanTags,
-        observacoes_medicas: trimmedMedical,
-        inativado_em: null,
-      });
-
-      const existingLocal = readLocalFallbackAthletes();
-      const mergedLocal = [
-        record,
-        ...existingLocal.filter((a) => a.id !== record.id),
-      ];
-      writeLocalFallbackAthletes(mergedLocal);
-      void cacheAthletesLocally(mergedLocal);
-
-      return { data: record, error: null };
-    }
-
-    // 2. Fallback automático caso as novas colunas CRM ainda não tenham sido migradas no banco
-    if (isMissingColumnOrSchemaError(insertError)) {
-      const { data: coreRow, error: coreError } = await supabase
-        .from("athletes")
-        .insert({
-          name: trimmedName,
-          email: trimmedEmail,
-          status: "ativo",
-        })
-        .select(CORE_ATHLETE_SELECT)
-        .single();
-
-      if (!coreError && coreRow) {
-        const record: AthleteRecord = {
-          id: String(coreRow.id),
-          trainer_id: user.id,
-          name: String(coreRow.name),
-          email: String(coreRow.email),
-          status: "ativo",
-          created_at: String(coreRow.created_at ?? new Date().toISOString()),
-          telefone: trimmedPhone,
-          objetivo: trimmedGoal,
-          tags: cleanTags,
-          observacoes_medicas: trimmedMedical,
-          inativado_em: null,
-        };
-
-        upsertLocalCrmExtras(record.id, {
-          telefone: trimmedPhone,
-          objetivo: trimmedGoal,
-          tags: cleanTags,
-          observacoes_medicas: trimmedMedical,
-          inativado_em: null,
-        });
-
-        const existingLocal = readLocalFallbackAthletes();
-        const mergedLocal = [
-          record,
-          ...existingLocal.filter((a) => a.id !== record.id),
-        ];
-        writeLocalFallbackAthletes(mergedLocal);
-        void cacheAthletesLocally(mergedLocal);
-
-        return { data: record, error: null };
-      }
-    }
-
-    // 3. Fallback local caso a tabela public.athletes ainda não exista
-    if (isMissingTableError(insertError)) {
-      const fallbackRecord: AthleteRecord = {
-        id:
-          typeof crypto !== "undefined" && "randomUUID" in crypto
-            ? crypto.randomUUID()
-            : `ath-${Date.now()}`,
-        trainer_id: user.id,
-        name: trimmedName,
-        email: trimmedEmail,
-        status: "ativo",
-        created_at: new Date().toISOString(),
-        telefone: trimmedPhone,
-        objetivo: trimmedGoal,
-        tags: cleanTags,
-        observacoes_medicas: trimmedMedical,
-        inativado_em: null,
-      };
-
-      upsertLocalCrmExtras(fallbackRecord.id, {
-        telefone: trimmedPhone,
-        objetivo: trimmedGoal,
-        tags: cleanTags,
-        observacoes_medicas: trimmedMedical,
-        inativado_em: null,
-      });
-
-      const existingList = readLocalFallbackAthletes();
-      const updatedList = [fallbackRecord, ...existingList];
-      writeLocalFallbackAthletes(updatedList);
-      void cacheAthletesLocally(updatedList);
-
-      return { data: fallbackRecord, error: null };
-    }
-
-    return {
-      data: null,
-      error:
-        insertError?.message ??
-        "Erro ao registar o atleta no Supabase. Verifique os dados informados.",
+    const newRecord: AthleteRecord = {
+      id: generatedId,
+      trainer_id: trainerId,
+      name: trimmedName,
+      email: trimmedEmail,
+      status: "ativo",
+      created_at: new Date().toISOString(),
+      telefone: trimmedPhone,
+      objetivo: trimmedGoal,
+      tags: cleanTags,
+      observacoes_medicas: trimmedMedical,
+      inativado_em: null,
     };
+
+    // 1. Gravação otimista local imediata (IndexedDB + localStorage)
+    upsertLocalCrmExtras(newRecord.id, {
+      telefone: trimmedPhone,
+      objetivo: trimmedGoal,
+      tags: cleanTags,
+      observacoes_medicas: trimmedMedical,
+      inativado_em: null,
+    });
+
+    const existingLocal = readLocalFallbackAthletes();
+    const updatedLocal = [
+      newRecord,
+      ...existingLocal.filter((a) => a.id !== newRecord.id),
+    ];
+    writeLocalFallbackAthletes(updatedLocal);
+
+    await putOfflineAthlete(newRecord);
+    await enqueueOfflineAthleteMutation({
+      athlete: newRecord,
+      mutationType: "athlete_create",
+    });
+
+    const activeCount = updatedLocal.filter((a) => a.status === "ativo").length;
+    notifyAthletesUpdated(activeCount);
+
+    // 2. Se online, dispara envio em segundo plano
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch(() => {});
+    }
+
+    return { data: newRecord, error: null };
   } catch (err) {
-    console.error("[LPS Athletes] Exceção ao criar atleta:", err);
+    console.error("[LPS Athletes] Exceção ao registar atleta offline-first:", err);
     return {
       data: null,
       error:
@@ -608,130 +565,100 @@ export async function updateAthleteInSupabase(
   athleteId: string,
   patch: AthleteUpdatePatch
 ): Promise<{ data: AthleteRecord | null; error: string | null }> {
-  const supabase = createClient();
-  if (!supabase) {
-    return { data: null, error: "Cliente Supabase não configurado." };
-  }
-
   try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const existingList = readLocalFallbackAthletes();
+    let currentAthlete =
+      existingList.find((item) => item.id === athleteId) ??
+      (await getOfflineAthleteById(athleteId));
 
-    if (!user) {
-      return { data: null, error: "Sessão expirada. Faça login novamente." };
-    }
-
-    const fullPayload: Record<string, unknown> = {};
-    const corePayload: Record<string, unknown> = {};
-    const extrasPatch: LocalCrmExtras = {};
-
-    if (patch.name !== undefined) {
-      fullPayload.name = patch.name.trim();
-      corePayload.name = patch.name.trim();
-    }
-    if (patch.email !== undefined) {
-      fullPayload.email = patch.email.trim().toLowerCase();
-      corePayload.email = patch.email.trim().toLowerCase();
-    }
-    if (patch.status !== undefined) {
-      fullPayload.status = patch.status;
-      corePayload.status = patch.status;
-    }
-    if (patch.telefone !== undefined) {
-      const val = patch.telefone?.trim() || null;
-      fullPayload.telefone = val;
-      extrasPatch.telefone = val;
-    }
-    if (patch.objetivo !== undefined) {
-      const val = patch.objetivo?.trim() || null;
-      fullPayload.objetivo = val;
-      extrasPatch.objetivo = val;
-    }
-    if (patch.tags !== undefined) {
-      const val = normalizeTags(patch.tags);
-      fullPayload.tags = val;
-      extrasPatch.tags = val;
-    }
-    if (patch.observacoes_medicas !== undefined) {
-      const val = patch.observacoes_medicas?.trim() || null;
-      fullPayload.observacoes_medicas = val;
-      extrasPatch.observacoes_medicas = val;
-    }
-    if (patch.inativado_em !== undefined) {
-      fullPayload.inativado_em = patch.inativado_em;
-      extrasPatch.inativado_em = patch.inativado_em;
+    if (!currentAthlete) {
+      currentAthlete = {
+        id: athleteId,
+        trainer_id: "",
+        name: patch.name?.trim() ?? "Atleta",
+        email: patch.email?.trim().toLowerCase() ?? "",
+        status: patch.status ?? "ativo",
+        created_at: new Date().toISOString(),
+        telefone: patch.telefone?.trim() || null,
+        objetivo: patch.objetivo?.trim() || null,
+        tags: normalizeTags(patch.tags),
+        observacoes_medicas: patch.observacoes_medicas?.trim() || null,
+        inativado_em: patch.inativado_em ?? null,
+      };
     }
 
-    upsertLocalCrmExtras(athleteId, extrasPatch);
+    const cleanTags =
+      patch.tags !== undefined
+        ? normalizeTags(patch.tags)
+        : currentAthlete.tags;
 
-    // 1. Tentativa completa no Supabase
-    const { data: updatedRow, error: updateError } = await supabase
-      .from("athletes")
-      .update(fullPayload)
-      .eq("id", athleteId)
-      .select(FULL_ATHLETE_SELECT)
-      .single();
-
-    if (!updateError && updatedRow) {
-      const record = mapRowToAthleteRecord(
-        updatedRow as Record<string, unknown>,
-        readLocalCrmExtrasMap()
-      );
-      const existingLocal = readLocalFallbackAthletes();
-      const updatedList = existingLocal.some((item) => item.id === athleteId)
-        ? existingLocal.map((item) => (item.id === athleteId ? record : item))
-        : [record, ...existingLocal];
-      writeLocalFallbackAthletes(updatedList);
-      void cacheAthletesLocally(updatedList);
-      return { data: record, error: null };
-    }
-
-    // 2. Fallback caso as colunas CRM ainda não estejam presentes na tabela
-    if (isMissingColumnOrSchemaError(updateError)) {
-      let coreRow: Record<string, unknown> | null = null;
-      if (Object.keys(corePayload).length > 0) {
-        const { data: fallbackRow, error: coreError } = await supabase
-          .from("athletes")
-          .update(corePayload)
-          .eq("id", athleteId)
-          .select(CORE_ATHLETE_SELECT)
-          .single();
-
-        if (coreError) {
-          return { data: null, error: coreError.message };
-        }
-        coreRow = fallbackRow as Record<string, unknown>;
-      } else {
-        const { data: currentRow } = await supabase
-          .from("athletes")
-          .select(CORE_ATHLETE_SELECT)
-          .eq("id", athleteId)
-          .single();
-        coreRow = (currentRow as Record<string, unknown>) ?? null;
-      }
-
-      if (coreRow) {
-        const record = mapRowToAthleteRecord(
-          coreRow,
-          readLocalCrmExtrasMap()
-        );
-        const existingLocal = readLocalFallbackAthletes();
-        const updatedList = existingLocal.some((item) => item.id === athleteId)
-          ? existingLocal.map((item) => (item.id === athleteId ? record : item))
-          : [record, ...existingLocal];
-        writeLocalFallbackAthletes(updatedList);
-        void cacheAthletesLocally(updatedList);
-        return { data: record, error: null };
-      }
-    }
-
-    return {
-      data: null,
-      error: updateError?.message ?? "Erro ao atualizar dados do aluno.",
+    const updatedRecord: AthleteRecord = {
+      ...currentAthlete,
+      name:
+        patch.name !== undefined ? patch.name.trim() : currentAthlete.name,
+      email:
+        patch.email !== undefined
+          ? patch.email.trim().toLowerCase()
+          : currentAthlete.email,
+      status: patch.status !== undefined ? patch.status : currentAthlete.status,
+      telefone:
+        patch.telefone !== undefined
+          ? patch.telefone?.trim() || null
+          : currentAthlete.telefone,
+      objetivo:
+        patch.objetivo !== undefined
+          ? patch.objetivo?.trim() || null
+          : currentAthlete.objetivo,
+      tags: cleanTags,
+      observacoes_medicas:
+        patch.observacoes_medicas !== undefined
+          ? patch.observacoes_medicas?.trim() || null
+          : currentAthlete.observacoes_medicas,
+      inativado_em:
+        patch.inativado_em !== undefined
+          ? patch.inativado_em
+          : currentAthlete.inativado_em,
     };
+
+    // 1. Atualização otimista imediata
+    upsertLocalCrmExtras(athleteId, {
+      telefone: updatedRecord.telefone,
+      objetivo: updatedRecord.objetivo,
+      tags: updatedRecord.tags,
+      observacoes_medicas: updatedRecord.observacoes_medicas,
+      inativado_em: updatedRecord.inativado_em,
+    });
+
+    const nextLocalList = existingList.some((item) => item.id === athleteId)
+      ? existingList.map((item) => (item.id === athleteId ? updatedRecord : item))
+      : [updatedRecord, ...existingList];
+    writeLocalFallbackAthletes(nextLocalList);
+
+    await putOfflineAthlete(updatedRecord);
+
+    const mutationType =
+      patch.status === "inativo"
+        ? "athlete_archive"
+        : patch.status === "ativo" && patch.inativado_em === null
+        ? "athlete_restore"
+        : "athlete_update";
+
+    await enqueueOfflineAthleteMutation({
+      athlete: updatedRecord,
+      mutationType,
+    });
+
+    const activeCount = nextLocalList.filter((a) => a.status === "ativo").length;
+    notifyAthletesUpdated(activeCount);
+
+    // 2. Se online, envia para Supabase em segundo plano
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch(() => {});
+    }
+
+    return { data: updatedRecord, error: null };
   } catch (err) {
-    console.error("[LPS Athletes] Exceção ao atualizar atleta:", err);
+    console.error("[LPS Athletes] Exceção ao atualizar atleta offline-first:", err);
     return {
       data: null,
       error:
@@ -761,44 +688,41 @@ export async function restoreAthleteInSupabase(
 export async function deleteAthletePermanentlyFromSupabase(
   athleteId: string
 ): Promise<{ error: string | null }> {
-  const supabase = createClient();
-  if (!supabase) {
-    return { error: "Cliente Supabase não configurado." };
-  }
-
   try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      return { error: "Sessão não encontrada." };
-    }
-
-    const { error } = await supabase
-      .from("athletes")
-      .delete()
-      .eq("id", athleteId);
-
-    if (error && !isMissingTableError(error)) {
-      return { error: error.message };
-    }
-
     removeLocalCrmExtras(athleteId);
 
     const existingLocal = readLocalFallbackAthletes();
     const filtered = existingLocal.filter((item) => item.id !== athleteId);
     writeLocalFallbackAthletes(filtered);
-    void cacheAthletesLocally(filtered);
+
+    await deleteOfflineAthlete(athleteId);
+    await enqueueOfflineAthleteMutation({
+      athlete: {
+        id: athleteId,
+        name: "",
+        email: "",
+        status: "inativo",
+        created_at: "",
+        trainer_id: "",
+      },
+      mutationType: "athlete_delete",
+    });
+
+    const activeCount = filtered.filter((a) => a.status === "ativo").length;
+    notifyAthletesUpdated(activeCount);
+
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch(() => {});
+    }
 
     return { error: null };
   } catch (err) {
-    console.error("[LPS Athletes] Erro na exclusão definitiva:", err);
+    console.error("[LPS Athletes] Erro na exclusão definitiva offline-first:", err);
     return {
       error:
         err instanceof Error
           ? err.message
-          : "Erro inesperado ao excluir definitivamente o aluno.",
+          : "Erro inesperado ao excluir o aluno.",
     };
   }
 }

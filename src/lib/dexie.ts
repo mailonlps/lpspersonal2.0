@@ -21,14 +21,25 @@ export interface OfflineExerciseRecord extends ExercisePrescription {
   updatedAt: number;
 }
 
+export type OfflineMutationType =
+  | "toggle_complete"
+  | "adjust_load"
+  | "update_exercise"
+  | "athlete_create"
+  | "athlete_update"
+  | "athlete_archive"
+  | "athlete_restore"
+  | "athlete_delete";
+
 export interface OfflineSyncMutation {
   id: string;
-  workoutId: string;
-  athleteId: string;
-  exerciseId: string;
-  mutationType: "toggle_complete" | "adjust_load" | "update_exercise";
-  exerciseSnapshot: ExercisePrescription;
-  workoutSnapshot: WorkoutRecord;
+  workoutId?: string;
+  athleteId?: string;
+  exerciseId?: string;
+  mutationType: OfflineMutationType;
+  exerciseSnapshot?: ExercisePrescription;
+  workoutSnapshot?: WorkoutRecord;
+  athleteSnapshot?: AthleteRecord;
   createdAt: number;
 }
 
@@ -73,6 +84,14 @@ class LpsPersonalOfflineDatabase extends Dexie {
       workouts: "id, athlete_id, trainer_id, status, updatedAt",
       exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
       syncQueue: "id, workoutId, athleteId, exerciseId, createdAt",
+      meta: "key",
+      mediaCache: "exerciseId, updatedAt",
+    });
+    this.version(3).stores({
+      athletes: "id, trainer_id, status, updatedAt",
+      workouts: "id, athlete_id, trainer_id, status, updatedAt",
+      exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
+      syncQueue: "id, athleteId, workoutId, exerciseId, createdAt",
       meta: "key",
       mediaCache: "exerciseId, updatedAt",
     });
@@ -127,6 +146,21 @@ function isSchemaOrMissingColumnError(
     msg.includes("schema cache") ||
     msg.includes("does not exist") ||
     msg.includes("relation")
+  );
+}
+
+function isMissingTableError(
+  err: { code?: string; message?: string } | null
+): boolean {
+  if (!err) return false;
+  const code = (err.code ?? "").toUpperCase();
+  const msg = (err.message ?? "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    msg.includes("could not find the table") ||
+    msg.includes("relation") ||
+    msg.includes("does not exist")
   );
 }
 
@@ -206,13 +240,137 @@ export async function cacheAthletesLocally(
   if (!isBrowser() || athletes.length === 0) return;
   try {
     const now = Date.now();
-    const records: OfflineAthleteRecord[] = athletes.map((item) => ({
-      ...item,
-      updatedAt: now,
-    }));
-    await lpsOfflineDb.athletes.bulkPut(records);
+    // Protege contra sobrescrever mutações otimistas locais pendentes de sincronização
+    const pendingItems = await lpsOfflineDb.syncQueue.toArray().catch(() => []);
+    const pendingAthleteIds = new Set(
+      pendingItems
+        .filter((i) => i.mutationType.startsWith("athlete_") && i.athleteId)
+        .map((i) => i.athleteId as string)
+    );
+
+    const recordsToPut: OfflineAthleteRecord[] = [];
+    for (const item of athletes) {
+      if (pendingAthleteIds.has(item.id)) {
+        // Preserva o registo otimista não confirmado na nuvem
+        continue;
+      }
+      recordsToPut.push({
+        ...item,
+        updatedAt: now,
+      });
+    }
+
+    if (recordsToPut.length > 0) {
+      await lpsOfflineDb.athletes.bulkPut(recordsToPut);
+    }
   } catch (err) {
     console.error("[LPS Dexie] Falha ao guardar atletas em cache local:", err);
+  }
+}
+
+export async function getOfflineAthletes(
+  statusFilter?: "ativo" | "inativo" | "all"
+): Promise<AthleteRecord[]> {
+  if (!isBrowser()) return [];
+  try {
+    const list = await lpsOfflineDb.athletes
+      .orderBy("updatedAt")
+      .reverse()
+      .toArray();
+
+    if (statusFilter === "ativo") {
+      return list.filter((a) => a.status === "ativo");
+    }
+    if (statusFilter === "inativo") {
+      return list.filter((a) => a.status === "inativo");
+    }
+    return list;
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao ler atletas do IndexedDB:", err);
+    return [];
+  }
+}
+
+export async function getOfflineAthleteById(
+  athleteId: string
+): Promise<AthleteRecord | null> {
+  if (!isBrowser() || !athleteId) return null;
+  try {
+    const record = await lpsOfflineDb.athletes.get(athleteId);
+    return record ?? null;
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao buscar atleta no IndexedDB:", err);
+    return null;
+  }
+}
+
+export async function putOfflineAthlete(
+  athlete: AthleteRecord
+): Promise<void> {
+  if (!isBrowser()) return;
+  try {
+    await lpsOfflineDb.athletes.put({
+      ...athlete,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao guardar atleta no Dexie:", err);
+  }
+}
+
+export async function deleteOfflineAthlete(
+  athleteId: string
+): Promise<void> {
+  if (!isBrowser() || !athleteId) return;
+  try {
+    await lpsOfflineDb.athletes.delete(athleteId);
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao remover atleta do Dexie:", err);
+  }
+}
+
+export async function enqueueOfflineAthleteMutation(params: {
+  athlete: AthleteRecord;
+  mutationType:
+    | "athlete_create"
+    | "athlete_update"
+    | "athlete_archive"
+    | "athlete_restore"
+    | "athlete_delete";
+}): Promise<void> {
+  if (!isBrowser()) return;
+  const { athlete, mutationType } = params;
+  const now = Date.now();
+
+  try {
+    if (mutationType === "athlete_delete") {
+      await lpsOfflineDb.athletes.delete(athlete.id);
+    } else {
+      await lpsOfflineDb.athletes.put({
+        ...athlete,
+        updatedAt: now,
+      });
+    }
+
+    const queueId = `sync-athlete-${athlete.id}`;
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      athleteId: athlete.id,
+      mutationType,
+      athleteSnapshot: athlete,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao enfileirar mutação de atleta:", err);
+  }
+}
+
+export async function getPendingOfflineMutationsCount(): Promise<number> {
+  if (!isBrowser()) return 0;
+  try {
+    return await lpsOfflineDb.syncQueue.count();
+  } catch {
+    return 0;
   }
 }
 
@@ -490,6 +648,117 @@ export async function flushOfflineQueueToSupabase(): Promise<FlushQueueResult> {
   }
 }
 
+async function flushSingleAthleteMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const athleteId = item.athleteId || item.athleteSnapshot?.id;
+  if (!athleteId) return;
+
+  if (item.mutationType === "athlete_delete") {
+    const { error } = await withSyncTimeout(
+      supabase.from("athletes").delete().eq("id", athleteId),
+      10000,
+      `DELETE public.athletes (${athleteId})`
+    );
+    if (error && !isMissingTableError(error)) {
+      throw error;
+    }
+    return;
+  }
+
+  const athlete = item.athleteSnapshot;
+  if (!athlete) return;
+
+  if (item.mutationType === "athlete_create") {
+    const { error } = await withSyncTimeout(
+      supabase.from("athletes").upsert(
+        {
+          id: athlete.id,
+          name: athlete.name,
+          email: athlete.email,
+          status: athlete.status,
+          telefone: athlete.telefone ?? null,
+          objetivo: athlete.objetivo ?? null,
+          tags: athlete.tags ?? [],
+          observacoes_medicas: athlete.observacoes_medicas ?? null,
+          inativado_em: athlete.inativado_em ?? null,
+        },
+        { onConflict: "id" }
+      ),
+      10000,
+      `UPSERT public.athletes (${athlete.name})`
+    );
+
+    if (error) {
+      if (isSchemaOrMissingColumnError(error)) {
+        const { error: coreErr } = await withSyncTimeout(
+          supabase.from("athletes").upsert(
+            {
+              id: athlete.id,
+              name: athlete.name,
+              email: athlete.email,
+              status: athlete.status,
+            },
+            { onConflict: "id" }
+          ),
+          8000,
+          `UPSERT core public.athletes (${athlete.name})`
+        );
+        if (coreErr && !isMissingTableError(coreErr)) throw coreErr;
+      } else if (!isMissingTableError(error)) {
+        throw error;
+      }
+    }
+    return;
+  }
+
+  if (
+    item.mutationType === "athlete_update" ||
+    item.mutationType === "athlete_archive" ||
+    item.mutationType === "athlete_restore"
+  ) {
+    const payload: Record<string, unknown> = {
+      name: athlete.name,
+      email: athlete.email,
+      status: athlete.status,
+      telefone: athlete.telefone ?? null,
+      objetivo: athlete.objetivo ?? null,
+      tags: athlete.tags ?? [],
+      observacoes_medicas: athlete.observacoes_medicas ?? null,
+      inativado_em: athlete.inativado_em ?? null,
+    };
+
+    const { error } = await withSyncTimeout(
+      supabase.from("athletes").update(payload).eq("id", athlete.id),
+      10000,
+      `UPDATE public.athletes (${athlete.name})`
+    );
+
+    if (error) {
+      if (isSchemaOrMissingColumnError(error)) {
+        const { error: coreErr } = await withSyncTimeout(
+          supabase
+            .from("athletes")
+            .update({
+              name: athlete.name,
+              email: athlete.email,
+              status: athlete.status,
+            })
+            .eq("id", athlete.id),
+          8000,
+          `UPDATE core public.athletes (${athlete.name})`
+        );
+        if (coreErr && !isMissingTableError(coreErr)) throw coreErr;
+      } else if (!isMissingTableError(error)) {
+        throw error;
+      }
+    }
+    return;
+  }
+}
+
 async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
   if (!isBrowser()) {
     return { flushedCount: 0, remainingCount: 0, error: null };
@@ -527,25 +796,14 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
       .toArray();
 
     // Authenticate current session
-    const authRes = await withSyncTimeout(
-      supabase.auth.getUser(),
-      10000,
-      "Validação de sessão Supabase (auth.getUser)"
-    );
-
-    const user = authRes.data?.user;
-    if (authRes.error || !user) {
-      console.error(
-        "[LPS Sync Error] Falha de autenticação ao tentar sincronizar fila:",
-        authRes.error
-      );
-      return {
-        flushedCount: 0,
-        remainingCount: pendingItems.length,
-        error:
-          authRes.error?.message ??
-          "Sessão expirada ou inválida. Inicie sessão novamente.",
-      };
+    let user = (await supabase.auth.getSession()).data?.session?.user ?? null;
+    if (!user) {
+      const authRes = await withSyncTimeout(
+        supabase.auth.getUser(),
+        10000,
+        "Validação de sessão Supabase (auth.getUser)"
+      ).catch(() => ({ data: { user: null }, error: null }));
+      user = authRes.data?.user ?? null;
     }
 
     // Prepare local fallback map (never stored in auth cookies)
@@ -571,7 +829,18 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
 
     for (const item of pendingItems) {
       try {
+        if (item.mutationType.startsWith("athlete_")) {
+          await flushSingleAthleteMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
         const ex = item.exerciseSnapshot;
+        if (!ex) {
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          continue;
+        }
         let savedInPostgresTable = false;
         let requiresFallbackConfirmation = false;
 
@@ -640,7 +909,14 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
           }
         }
 
-        const athleteId = item.athleteId || item.workoutSnapshot.athlete_id;
+        const athleteId = item.athleteId || item.workoutSnapshot?.athlete_id;
+        if (!athleteId) {
+          if (savedInPostgresTable || requiresFallbackConfirmation) {
+            confirmedItems.push(item);
+          }
+          continue;
+        }
+
         const localSnap = await getOfflineFactoryFloorSnapshot(athleteId);
         const existingBundle = currentLocalWorkoutsMap[athleteId];
 
@@ -658,7 +934,14 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
           workout:
             localSnap.workout ??
             existingBundle?.workout ??
-            item.workoutSnapshot,
+            item.workoutSnapshot ?? {
+              id: item.workoutId ?? "wk-fallback",
+              athlete_id: athleteId,
+              trainer_id: "",
+              title: "Ficha de Treino",
+              status: "ativo",
+              created_at: new Date().toISOString(),
+            },
           exercises: updatedExercisesList.map((e) => ({
             ...e,
             imageUrl:
@@ -693,10 +976,12 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
       }
 
       for (const confirmed of confirmedItems) {
-        await lpsOfflineDb.exercises.update(confirmed.exerciseId, {
-          dirty: false,
-          updatedAt: Date.now(),
-        });
+        if (confirmed.exerciseId) {
+          await lpsOfflineDb.exercises.update(confirmed.exerciseId, {
+            dirty: false,
+            updatedAt: Date.now(),
+          });
+        }
         await lpsOfflineDb.syncQueue.delete(confirmed.id);
         flushedCount += 1;
       }

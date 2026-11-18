@@ -24,6 +24,7 @@ import {
   resolvePreferredAthleteId,
   saveSelectedAthleteId,
 } from "@/lib/supabase/athletes";
+import { flushOfflineQueueToSupabase } from "@/lib/dexie";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -139,12 +140,20 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
       void refreshAthletes();
     }
 
+    function handleOnline() {
+      void flushOfflineQueueToSupabase().then(() => {
+        void refreshAthletes();
+      });
+    }
+
     window.addEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
     window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+    window.addEventListener("online", handleOnline);
 
     return () => {
       window.removeEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
       window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
+      window.removeEventListener("online", handleOnline);
     };
   }, [refreshAthletes]);
 
