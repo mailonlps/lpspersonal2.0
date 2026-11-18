@@ -237,16 +237,33 @@ export async function getCachedExerciseMediaOffline(
 export async function cacheAthletesLocally(
   athletes: AthleteRecord[]
 ): Promise<void> {
-  if (!isBrowser() || athletes.length === 0) return;
+  if (!isBrowser()) return;
   try {
     const now = Date.now();
     // Protege contra sobrescrever mutações otimistas locais pendentes de sincronização
     const pendingItems = await lpsOfflineDb.syncQueue.toArray().catch(() => []);
+    const pendingCreates = new Set(
+      pendingItems
+        .filter((i) => i.mutationType === "athlete_create" && i.athleteId)
+        .map((i) => i.athleteId as string)
+    );
     const pendingAthleteIds = new Set(
       pendingItems
         .filter((i) => i.mutationType.startsWith("athlete_") && i.athleteId)
         .map((i) => i.athleteId as string)
     );
+
+    const validIds = new Set(athletes.map((a) => a.id));
+    const currentStored = await lpsOfflineDb.athletes.toArray().catch(() => []);
+
+    // Reconciliação: remove do IndexedDB qualquer atleta que não exista mais no servidor e não tenha criação pendente
+    const idsToDelete = currentStored
+      .filter((stored) => !validIds.has(stored.id) && !pendingCreates.has(stored.id))
+      .map((stored) => stored.id);
+
+    if (idsToDelete.length > 0) {
+      await lpsOfflineDb.athletes.bulkDelete(idsToDelete);
+    }
 
     const recordsToPut: OfflineAthleteRecord[] = [];
     for (const item of athletes) {
@@ -663,6 +680,15 @@ async function flushSingleAthleteMutation(
       `DELETE public.athletes (${athleteId})`
     );
     if (error && !isMissingTableError(error)) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no DELETE public.athletes (${athleteId}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
       throw error;
     }
     return;
@@ -671,7 +697,7 @@ async function flushSingleAthleteMutation(
   const athlete = item.athleteSnapshot;
   if (!athlete) return;
 
-  // Utiliza estritamente as colunas reais da tabela public.athletes para evitar erros HTTP 400
+  // Utiliza estritamente as colunas reais da tabela public.athletes para evitar erros HTTP 400 (42703 trainer_id inexistente)
   if (item.mutationType === "athlete_create") {
     const payload: Record<string, unknown> = {
       id: athlete.id,
@@ -679,9 +705,7 @@ async function flushSingleAthleteMutation(
       email: athlete.email,
       status: athlete.status,
     };
-    if (athlete.trainer_id) {
-      payload.trainer_id = athlete.trainer_id;
-    }
+    // trainer_id removido para prevenir erro 42703 (coluna inexistente em public.athletes)
 
     const { error } = await withSyncTimeout(
       supabase.from("athletes").upsert(payload, { onConflict: "id" }),
@@ -690,6 +714,15 @@ async function flushSingleAthleteMutation(
     );
 
     if (error && !isMissingTableError(error)) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.athletes (${athlete.name} / ${athlete.id}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
       throw error;
     }
     return;
@@ -713,6 +746,15 @@ async function flushSingleAthleteMutation(
     );
 
     if (error && !isMissingTableError(error)) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no UPDATE public.athletes (${athlete.name} / ${athlete.id}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
       throw error;
     }
     return;
@@ -914,7 +956,7 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
         }
       } catch (itemErr) {
         console.error(
-          `[LPS Sync Error] Exceção ao processar item ${item.id} da fila Dexie:`,
+          `[LPS Sync Error] Falha completa ao sincronizar item ${item.id} (${item.mutationType}) com o Supabase. Item mantido na fila offline:`,
           itemErr
         );
         lastErrorMessage =

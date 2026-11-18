@@ -19,8 +19,8 @@ export const INACTIVE_RETENTION_DAYS = 160;
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
 const LOCAL_CRM_EXTRAS_KEY = "lps_athlete_crm_extras";
 
-// Colunas reais existentes na tabela public.athletes do Supabase (zero 400 errors)
-const ATHLETE_SELECT = "id, trainer_id, name, email, status, created_at";
+// Colunas reais existentes na tabela public.athletes do Supabase (zero 400/42703 errors)
+const ATHLETE_SELECT = "id, name, email, status, created_at";
 
 interface LocalCrmExtras {
   telefone?: string | null;
@@ -501,15 +501,44 @@ export async function fetchAllAthletesFromSupabase(options?: {
       }
 
       const rawList = Array.isArray(rows) ? (rows as Record<string, unknown>[]) : [];
+      const remoteIds = new Set(rawList.map((r) => String(r.id)));
 
       // Reconciliação Offline-First: mutações locais na syncQueue têm precedência (Last-Write-Wins)
       const pendingItems = await lpsOfflineDb.syncQueue
         .toArray()
         .catch(() => []);
-      const pendingMap = new Map<string, string>();
+      const pendingCreates = new Set<string>();
+      const pendingDeletes = new Set<string>();
+      const pendingUpdates = new Map<string, string>();
+
       for (const p of pendingItems) {
-        if (p.mutationType.startsWith("athlete_") && p.athleteId) {
-          pendingMap.set(p.athleteId, p.mutationType);
+        if (!p.mutationType.startsWith("athlete_") || !p.athleteId) continue;
+        if (p.mutationType === "athlete_create") {
+          pendingCreates.add(p.athleteId);
+        } else if (p.mutationType === "athlete_delete") {
+          pendingDeletes.add(p.athleteId);
+        } else {
+          pendingUpdates.set(p.athleteId, p.mutationType);
+        }
+      }
+
+      // Reconciliação de Exclusões no Pull:
+      // Remove do IndexedDB local qualquer atleta que não exista mais no servidor e não tenha athlete_create pendente
+      const localOfflineAthletes = await lpsOfflineDb.athletes
+        .toArray()
+        .catch(() => []);
+
+      const idsToDeleteLocally: string[] = [];
+      for (const localAthlete of localOfflineAthletes) {
+        if (!remoteIds.has(localAthlete.id) && !pendingCreates.has(localAthlete.id)) {
+          idsToDeleteLocally.push(localAthlete.id);
+        }
+      }
+
+      if (idsToDeleteLocally.length > 0) {
+        await lpsOfflineDb.athletes.bulkDelete(idsToDeleteLocally).catch(() => {});
+        for (const id of idsToDeleteLocally) {
+          removeLocalCrmExtras(id);
         }
       }
 
@@ -518,13 +547,12 @@ export async function fetchAllAthletesFromSupabase(options?: {
 
       for (const row of rawList) {
         const id = String(row.id);
-        const pendingType = pendingMap.get(id);
 
-        if (pendingType === "athlete_delete") {
+        if (pendingDeletes.has(id)) {
           continue;
         }
 
-        if (pendingType && localMap.has(id)) {
+        if (pendingUpdates.has(id) && localMap.has(id)) {
           rawReconciled.push(localMap.get(id)!);
           localMap.delete(id);
           continue;
@@ -536,19 +564,20 @@ export async function fetchAllAthletesFromSupabase(options?: {
       }
 
       // Adiciona atletas criados offline que ainda não chegaram à nuvem
-      Array.from(localMap.values()).forEach((localAthlete) => {
-        if (pendingMap.has(localAthlete.id)) {
+      for (const localAthlete of localOfflineAthletes) {
+        if (
+          pendingCreates.has(localAthlete.id) &&
+          !rawReconciled.some((a) => a.id === localAthlete.id)
+        ) {
           rawReconciled.push(localAthlete);
         }
-      });
+      }
 
       const reconciled = deduplicateAndSortAthletes(rawReconciled);
 
-      // Só grava no cache local se houver alteração real
-      if (!areAthleteListsEqual(cachedFromLocal, reconciled)) {
-        writeLocalFallbackAthletes(reconciled);
-        void cacheAthletesLocally(reconciled);
-      }
+      // Atualiza o cache local (IndexedDB e localStorage)
+      writeLocalFallbackAthletes(reconciled);
+      await cacheAthletesLocally(reconciled);
 
       lastFetchTimestamp = Date.now();
       inMemoryAthletesCache = reconciled;
@@ -644,9 +673,14 @@ export async function createAthleteInSupabase(
     const activeCount = updatedLocal.filter((a) => a.status === "ativo").length;
     notifyAthletesUpdated(activeCount);
 
-    // 2. Se online, dispara envio em segundo plano
-    if (typeof navigator === "undefined" || navigator.onLine) {
-      void flushOfflineQueueToSupabase().catch(() => {});
+    // 2. Se online (navigator.onLine === true), dispara flushOfflineQueueToSupabase imediatamente
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch((err) => {
+        console.error(
+          "[LPS Push Error] Falha imediata ao sincronizar criação de atleta no Supabase:",
+          err
+        );
+      });
     }
 
     return { data: newRecord, error: null };
@@ -755,9 +789,14 @@ export async function updateAthleteInSupabase(
     const activeCount = nextLocalList.filter((a) => a.status === "ativo").length;
     notifyAthletesUpdated(activeCount);
 
-    // 2. Se online, envia para Supabase em segundo plano
-    if (typeof navigator === "undefined" || navigator.onLine) {
-      void flushOfflineQueueToSupabase().catch(() => {});
+    // 2. Se online (navigator.onLine === true), dispara flushOfflineQueueToSupabase imediatamente
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch((err) => {
+        console.error(
+          "[LPS Push Error] Falha imediata ao sincronizar atualização de atleta no Supabase:",
+          err
+        );
+      });
     }
 
     return { data: updatedRecord, error: null };
@@ -818,8 +857,14 @@ export async function deleteAthletePermanentlyFromSupabase(
     const activeCount = filtered.filter((a) => a.status === "ativo").length;
     notifyAthletesUpdated(activeCount);
 
-    if (typeof navigator === "undefined" || navigator.onLine) {
-      void flushOfflineQueueToSupabase().catch(() => {});
+    // Se online (navigator.onLine === true), dispara flushOfflineQueueToSupabase imediatamente
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      void flushOfflineQueueToSupabase().catch((err) => {
+        console.error(
+          "[LPS Push Error] Falha imediata ao sincronizar exclusão definitiva de atleta no Supabase:",
+          err
+        );
+      });
     }
 
     return { error: null };

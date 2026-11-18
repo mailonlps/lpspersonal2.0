@@ -338,7 +338,7 @@ export function AthletesCrmModule({
       // 2. Fetch remoto Supabase único com trava de concorrência e cooldown
       try {
         const remote = await fetchAllAthletesFromSupabase();
-        if (isMounted && remote.length > 0) {
+        if (isMounted) {
           const dedupedRemote = deduplicateAndSortAthletes(remote);
           setAthletes((prev) => {
             if (areAthleteListsEqual(prev, dedupedRemote)) return prev;
@@ -363,7 +363,7 @@ export function AthletesCrmModule({
     // Listener para mutações locais disparadas por modais/slide-over: lê APENAS do IndexedDB (zero fetch remoto)
     function handleAthletesUpdated() {
       void getOfflineAthletes("all").then((data) => {
-        if (isMounted && data.length > 0) {
+        if (isMounted) {
           const deduped = deduplicateAndSortAthletes(data);
           setAthletes((prev) => {
             if (areAthleteListsEqual(prev, deduped)) return prev;
@@ -377,7 +377,7 @@ export function AthletesCrmModule({
     function handleOnline() {
       void flushOfflineQueueToSupabase().then(() => {
         void fetchAllAthletesFromSupabase({ forceRefresh: true }).then((remote) => {
-          if (isMounted && remote.length > 0) {
+          if (isMounted) {
             const dedupedRemote = deduplicateAndSortAthletes(remote);
             setAthletes((prev) => {
               if (areAthleteListsEqual(prev, dedupedRemote)) return prev;

@@ -74,20 +74,18 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
 
   const refreshAthletes = useCallback(async () => {
     const remoteAthletes = await fetchAthletesFromSupabase();
-    if (remoteAthletes.length > 0) {
-      const deduped = deduplicateAndSortAthletes(remoteAthletes);
-      setAthletes((prev) => {
-        if (areAthleteListsEqual(prev, deduped)) return prev;
-        return deduped;
-      });
-      setSelectedAthleteId((prev) => {
-        const preferred = resolvePreferredAthleteId(deduped, prev);
-        if (preferred) {
-          saveSelectedAthleteId(preferred);
-        }
-        return preferred;
-      });
-    }
+    const deduped = deduplicateAndSortAthletes(remoteAthletes);
+    setAthletes((prev) => {
+      if (areAthleteListsEqual(prev, deduped)) return prev;
+      return deduped;
+    });
+    setSelectedAthleteId((prev) => {
+      const preferred = resolvePreferredAthleteId(deduped, prev);
+      if (preferred) {
+        saveSelectedAthleteId(preferred);
+      }
+      return preferred;
+    });
   }, []);
 
   const selectAthlete = useCallback(
