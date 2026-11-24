@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import { AppShell } from "@/components/features/navigation/app-shell";
-import { fetchActiveAthletesServer } from "@/lib/server";
+import { PwaManager } from "@/components/features/pwa/pwa-manager";
 import "./globals.css";
 
 const inter = Inter({
@@ -13,7 +13,17 @@ const inter = Inter({
 export const metadata: Metadata = {
   title: "LPS Personal | Plataforma de Alta Performance para Personal Trainers",
   description:
-    "SaaS premium para prescrição biomecânica na Sala de Comando e execução ágil no Chão de Fábrica.",
+    "SaaS premium Offline-First para prescrição biomecânica na Sala de Comando, CRM de alunos, cargas e execução ágil no Chão de Fábrica.",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "LPS Personal",
+  },
+  icons: {
+    icon: "/icons/icon-192.svg",
+    apple: "/icons/icon-192.svg",
+  },
 };
 
 export const viewport: Viewport = {
@@ -23,19 +33,18 @@ export const viewport: Viewport = {
   maximumScale: 1,
 };
 
-export default async function RootLayout({
+export default function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const initialAthletes = await fetchActiveAthletesServer();
-
   return (
     <html lang="pt-BR" className="dark">
       <body
         className={`${inter.className} min-h-screen bg-zinc-950 bg-onyx-radial text-zinc-100 selection:bg-gold/25 selection:text-gold`}
       >
-        <AppShell initialAthletes={initialAthletes}>{children}</AppShell>
+        <PwaManager />
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );

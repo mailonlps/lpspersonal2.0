@@ -9,6 +9,7 @@ import {
   lpsOfflineDb,
 } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
+import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
 import type { AthleteRecord, AthleteStatus } from "@/types/lps";
 
 export const ATHLETES_UPDATED_EVENT = "lps:athletes-updated";
@@ -656,17 +657,7 @@ export async function createAthleteInSupabase(
   input: AthleteMutationInput
 ): Promise<{ data: AthleteRecord | null; error: string | null }> {
   try {
-    const supabase = createClient();
-    let trainerId = "";
-
-    if (supabase) {
-      try {
-        const session = (await supabase.auth.getSession()).data.session;
-        trainerId = session?.user?.id ?? "";
-      } catch {
-        // Modo offline
-      }
-    }
+    const trainerId = readCachedTrainerProfile()?.id ?? "";
 
     const trimmedName = input.name.trim();
     const trimmedEmail = input.email.trim().toLowerCase();

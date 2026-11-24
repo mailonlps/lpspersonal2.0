@@ -55,6 +55,10 @@ import {
   flushOfflineQueueToSupabase,
   getOfflineAthletes,
 } from "@/lib/dexie";
+import {
+  readCachedTrainerProfile,
+  resolveOfflineSafeTrainerSession,
+} from "@/lib/supabase/offline-auth";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -322,20 +326,41 @@ export function AthletesCrmModule({
     }
   }
 
-  // Hydrate inicial (montagem única) com leitura Dexie imediata + 1 fetch Supabase
+  const [displayTrainerName, setDisplayTrainerName] =
+    useState<string>(trainerName);
+
+  // Hydrate inicial (montagem única) com leitura Dexie imediata + Pull Supabase somente se online
   useEffect(() => {
     let isMounted = true;
+
+    const cachedTrainer = readCachedTrainerProfile();
+    if (cachedTrainer?.trainerName) {
+      setDisplayTrainerName(cachedTrainer.trainerName);
+    }
+    void resolveOfflineSafeTrainerSession().then(({ profile }) => {
+      if (isMounted && profile?.trainerName) {
+        setDisplayTrainerName(profile.trainerName);
+      }
+    });
 
     async function initAthletes() {
       // 1. Leitura imediata do cache local Dexie (zero delay)
       const localCached = await getOfflineAthletes("all").catch(() => []);
       if (isMounted && localCached.length > 0) {
         const dedupedLocal = deduplicateAndSortAthletes(localCached);
-        setAthletes((prev) => (prev.length === 0 ? dedupedLocal : prev));
+        setAthletes((prev) =>
+          areAthleteListsEqual(prev, dedupedLocal) ? prev : dedupedLocal
+        );
         setIsLoading(false);
       }
 
-      // 2. Fetch remoto Supabase único com trava de concorrência e cooldown
+      // Se estiver sem rede, encerra imediatamente usando apenas os dados locais do Dexie
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (isMounted) setIsLoading(false);
+        return;
+      }
+
+      // 2. Fetch remoto Supabase único em background quando online
       try {
         const remote = await fetchAllAthletesFromSupabase();
         if (isMounted) {
@@ -1114,7 +1139,7 @@ export function AthletesCrmModule({
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-gold">
             <Users className="h-3.5 w-3.5" />
-            <span>CRM de Alta Performance • {trainerName}</span>
+            <span>CRM de Alta Performance • {displayTrainerName}</span>
           </div>
           <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-zinc-100 sm:text-3xl">
             Atletas & Alunos

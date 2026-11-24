@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -68,6 +69,10 @@ import {
   getLocalIsoDate,
 } from "@/lib/supabase/exercise-logs";
 import { fetchOrCreateAthleteWorkout } from "@/lib/supabase/workouts";
+import {
+  readCachedTrainerProfile,
+  resolveOfflineSafeTrainerSession,
+} from "@/lib/supabase/offline-auth";
 import type { AthleteRecord, ExerciseLogRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -173,10 +178,13 @@ export function LoadsProgressionModule({
   initialAthletes,
   trainerName,
 }: LoadsProgressionModuleProps) {
+  const router = useRouter();
   const athleteSelection = useAthleteSelection();
   const athleteSelectionRef = useRef(athleteSelection);
   athleteSelectionRef.current = athleteSelection;
 
+  const [displayTrainerName, setDisplayTrainerName] =
+    useState<string>(trainerName);
   const [isClientMounted, setIsClientMounted] = useState<boolean>(false);
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
@@ -242,6 +250,16 @@ export function LoadsProgressionModule({
     setIsClientMounted(true);
     setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
 
+    const cachedTrainer = readCachedTrainerProfile();
+    if (cachedTrainer?.trainerName) {
+      setDisplayTrainerName(cachedTrainer.trainerName);
+    }
+    void resolveOfflineSafeTrainerSession().then(({ profile }) => {
+      if (isMounted && profile?.trainerName) {
+        setDisplayTrainerName(profile.trainerName);
+      }
+    });
+
     async function hydrateAthletes() {
       const savedId = readSavedSelectedAthleteId();
       const localAthletes = await getOfflineAthletes("all").catch(() => []);
@@ -260,23 +278,25 @@ export function LoadsProgressionModule({
         );
       }
 
-      try {
-        const remoteAthletes = await fetchAllAthletesFromSupabase();
-        if (isMounted) {
-          const dedupedRemote = deduplicateAndSortAthletes(remoteAthletes);
-          setAthletes((prev) =>
-            areAthleteListsEqual(prev, dedupedRemote) ? prev : dedupedRemote
-          );
-          setSelectedAthleteId((prev) => {
-            const currentSaved = readSavedSelectedAthleteId();
-            return resolvePreferredAthleteId(
-              dedupedRemote,
-              prev || currentSaved || undefined
+      if (typeof navigator !== "undefined" && navigator.onLine) {
+        try {
+          const remoteAthletes = await fetchAllAthletesFromSupabase();
+          if (isMounted) {
+            const dedupedRemote = deduplicateAndSortAthletes(remoteAthletes);
+            setAthletes((prev) =>
+              areAthleteListsEqual(prev, dedupedRemote) ? prev : dedupedRemote
             );
-          });
+            setSelectedAthleteId((prev) => {
+              const currentSaved = readSavedSelectedAthleteId();
+              return resolvePreferredAthleteId(
+                dedupedRemote,
+                prev || currentSaved || undefined
+              );
+            });
+          }
+        } catch {
+          // Offline fallback already hydrated
         }
-      } catch {
-        // Offline fallback already hydrated
       }
 
       if (isMounted) {
@@ -374,6 +394,14 @@ export function LoadsProgressionModule({
 
       if (dedupedLocalLogs.length > 0) {
         setIsLoadingLogs(false);
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await refreshQueueCount();
+        if (isCurrent) {
+          setIsLoadingLogs(false);
+        }
+        return;
       }
 
       // Pull reconciliado do Supabase (com trava de concorrência e cooldown)
@@ -767,7 +795,7 @@ export function LoadsProgressionModule({
         <div>
           <div className="flex flex-wrap items-center gap-2.5 text-xs font-semibold uppercase tracking-[0.2em] text-gold">
             <Activity className="h-3.5 w-3.5" />
-            <span>Periodização & Força • {trainerName}</span>
+            <span>Periodização & Força • {displayTrainerName}</span>
 
             <span
               className={cn(
@@ -949,7 +977,7 @@ export function LoadsProgressionModule({
           description="Cadastre um aluno na aba Atletas & Alunos para registar cargas e acompanhar a evolução de força."
           actionLabel="Ir para Atletas & Alunos"
           onAction={() => {
-            window.location.href = "/athletes";
+            router.push("/athletes");
           }}
         />
       ) : isLoadingLogs ? (

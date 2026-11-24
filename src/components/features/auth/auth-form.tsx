@@ -19,6 +19,10 @@ import { GlassCard } from "@/components/ui/glass-card";
 import { GoldButton } from "@/components/ui/gold-button";
 import { LpsInput } from "@/components/ui/lps-input";
 import { createClient } from "@/lib/supabase/client";
+import {
+  resolveOfflineSafeTrainerSession,
+  saveCachedTrainerProfileFromUser,
+} from "@/lib/supabase/offline-auth";
 import { cn } from "@/lib/utils";
 
 type AuthMode = "login" | "register";
@@ -101,21 +105,12 @@ export function AuthForm() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const supabase = createClient();
-    if (!supabase) return;
-
     let active = true;
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
-        if (active && data.session) {
-          router.replace("/");
-          router.refresh();
-        }
-      })
-      .catch(() => {
-        // Ignore initial session check errors
-      });
+    void resolveOfflineSafeTrainerSession().then(({ isAuthenticated }) => {
+      if (active && isAuthenticated) {
+        router.replace("/");
+      }
+    });
 
     return () => {
       active = false;
@@ -154,6 +149,13 @@ export function AuthForm() {
       return;
     }
 
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setErrorMessage(
+        "Dispositivo sem ligação à Internet. Conecte-se uma primeira vez para iniciar sessão no LPS Personal."
+      );
+      return;
+    }
+
     const supabase = createClient();
 
     if (!supabase) {
@@ -180,8 +182,10 @@ export function AuthForm() {
         }
 
         if (data.session) {
+          if (data.session.user) {
+            saveCachedTrainerProfileFromUser(data.session.user);
+          }
           router.push("/");
-          router.refresh();
           return;
         }
 
@@ -209,8 +213,10 @@ export function AuthForm() {
       }
 
       if (data.session) {
+        if (data.session.user) {
+          saveCachedTrainerProfileFromUser(data.session.user);
+        }
         router.push("/");
-        router.refresh();
         return;
       }
 

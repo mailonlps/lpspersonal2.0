@@ -70,6 +70,7 @@ import {
   updateExerciseVariablesInSupabase,
   type BaseExerciseTemplate,
 } from "@/lib/supabase/workouts";
+import { enqueueOfflineWorkoutPrescriptionMutation } from "@/lib/dexie";
 import type {
   AthleteRecord,
   ExercisePrescription,
@@ -1641,45 +1642,85 @@ export function WorkoutPrescriptionBuilder({
         })),
       }));
 
-      const response = await fetch("/api/workouts/save", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
+      const syncPayload = {
+        workoutId: workout?.id,
+        selectedAthleteId: targetAthleteId,
+        name: workoutTitle,
+        content: {
+          workoutTitle,
+          athleteId: targetAthleteId,
+          athleteName:
+            athleteSelection?.selectedAthlete?.name ?? athlete?.name ?? "",
+          blocks: serializedBlocks,
+          exercises,
+          updatedAt: new Date().toISOString(),
         },
-        body: JSON.stringify({
-          workoutId: workout?.id,
-          selectedAthleteId: targetAthleteId,
-          name: workoutTitle,
-          content: {
-            workoutTitle,
-            athleteId: targetAthleteId,
-            athleteName:
-              athleteSelection?.selectedAthlete?.name ?? athlete?.name ?? "",
-            blocks: serializedBlocks,
-            exercises,
-            updatedAt: new Date().toISOString(),
-          },
-        }),
-      });
-
-      const result = (await response.json()) as {
-        success?: boolean;
-        message?: string;
-        error?: string;
       };
 
-      if (!response.ok || result.error) {
+      const fallbackWorkoutRecord: WorkoutRecord = workout ?? {
+        id:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `wrk-${Date.now()}`,
+        athlete_id: targetAthleteId,
+        trainer_id: "",
+        title: workoutTitle,
+        status: "ativo",
+        created_at: new Date().toISOString(),
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        await enqueueOfflineWorkoutPrescriptionMutation({
+          workout: fallbackWorkoutRecord,
+          payload: syncPayload,
+        });
         showToastFeedback(
-          "error",
-          result.error ?? "Erro ao salvar a prescrição no Supabase."
+          "success",
+          "Prescrição salva localmente (Modo Offline). Sincronizará automaticamente ao reconectar."
         );
         return;
       }
 
-      showToastFeedback(
-        "success",
-        result.message ?? "Treino salvo com sucesso!"
-      );
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 8000);
+        const response = await fetch("/api/workouts/save", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(syncPayload),
+          signal: controller.signal,
+        }).finally(() => window.clearTimeout(timer));
+
+        const result = (await response.json()) as {
+          success?: boolean;
+          message?: string;
+          error?: string;
+        };
+
+        if (!response.ok || result.error) {
+          showToastFeedback(
+            "error",
+            result.error ?? "Erro ao salvar a prescrição no Supabase."
+          );
+          return;
+        }
+
+        showToastFeedback(
+          "success",
+          result.message ?? "Treino salvo com sucesso!"
+        );
+      } catch {
+        await enqueueOfflineWorkoutPrescriptionMutation({
+          workout: fallbackWorkoutRecord,
+          payload: syncPayload,
+        });
+        showToastFeedback(
+          "success",
+          "Sem conexão estável: prescrição enfileirada no Dexie e sincronizará automaticamente."
+        );
+      }
     } catch (err) {
       showToastFeedback(
         "error",

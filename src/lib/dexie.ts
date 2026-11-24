@@ -30,6 +30,7 @@ export type OfflineMutationType =
   | "toggle_complete"
   | "adjust_load"
   | "update_exercise"
+  | "workout_upsert"
   | "athlete_create"
   | "athlete_update"
   | "athlete_archive"
@@ -37,6 +38,21 @@ export type OfflineMutationType =
   | "athlete_delete"
   | "exercise_log_upsert"
   | "exercise_log_delete";
+
+export interface WorkoutPrescriptionSyncPayload {
+  workoutId?: string;
+  selectedAthleteId: string;
+  name: string;
+  createNewCopy?: boolean;
+  content: {
+    workoutTitle: string;
+    athleteId: string;
+    athleteName: string;
+    blocks: unknown[];
+    exercises: ExercisePrescription[];
+    updatedAt: string;
+  };
+}
 
 export interface OfflineSyncMutation {
   id: string;
@@ -47,6 +63,7 @@ export interface OfflineSyncMutation {
   mutationType: OfflineMutationType;
   exerciseSnapshot?: ExercisePrescription;
   workoutSnapshot?: WorkoutRecord;
+  workoutPrescriptionPayload?: WorkoutPrescriptionSyncPayload;
   athleteSnapshot?: AthleteRecord;
   exerciseLogSnapshot?: ExerciseLogRecord;
   createdAt: number;
@@ -511,6 +528,63 @@ export async function enqueueOfflineExerciseLogMutation(params: {
   } catch (err) {
     console.error(
       "[LPS Dexie] Erro ao enfileirar mutação de histórico de carga:",
+      err
+    );
+  }
+}
+
+export async function enqueueOfflineWorkoutPrescriptionMutation(params: {
+  workout: WorkoutRecord;
+  payload: WorkoutPrescriptionSyncPayload;
+}): Promise<void> {
+  if (!isBrowser()) return;
+  const { workout, payload } = params;
+  const now = Date.now();
+  const targetAthleteId = payload.selectedAthleteId || workout.athlete_id;
+
+  try {
+    await cacheWorkoutLocally(workout, payload.content.exercises);
+
+    try {
+      const rawLocal = window.localStorage.getItem("lps_fallback_workouts");
+      const currentMap = rawLocal
+        ? (JSON.parse(rawLocal) as Record<
+            string,
+            { workout: WorkoutRecord; exercises: ExercisePrescription[] }
+          >)
+        : {};
+      currentMap[targetAthleteId] = {
+        workout,
+        exercises: payload.content.exercises.map((ex) => ({
+          ...ex,
+          imageUrl:
+            ex.imageUrl && ex.imageUrl.length > 512 ? null : (ex.imageUrl ?? null),
+        })),
+      };
+      window.localStorage.setItem(
+        "lps_fallback_workouts",
+        JSON.stringify(currentMap)
+      );
+    } catch {
+      // Ignore localStorage quota warnings
+    }
+
+    const queueId = payload.createNewCopy
+      ? `sync-workout-copy-${targetAthleteId}-${now}`
+      : `sync-workout-${targetAthleteId}`;
+
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      athleteId: targetAthleteId,
+      workoutId: workout.id,
+      mutationType: "workout_upsert",
+      workoutSnapshot: workout,
+      workoutPrescriptionPayload: payload,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao enfileirar prescrição de treino offline:",
       err
     );
   }
@@ -1087,6 +1161,101 @@ async function flushSingleExerciseLogMutation(
   }
 }
 
+async function flushSingleWorkoutPrescriptionMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const payload = item.workoutPrescriptionPayload;
+  if (!payload || !payload.selectedAthleteId) return;
+
+  const targetAthleteId = payload.selectedAthleteId.trim();
+  if (!SYNC_UUID_REGEX.test(targetAthleteId)) {
+    const err = new Error(
+      `selectedAthleteId "${targetAthleteId}" não é um UUID válido para public.workouts.`
+    );
+    console.error("[LPS Sync Push Error]", err);
+    throw err;
+  }
+
+  const workoutName =
+    (payload.name || payload.content.workoutTitle || "").trim() ||
+    "Microciclo A • Hipertrofia & Força";
+
+  const { data: existingRows, error: lookupError } = await withSyncTimeout(
+    supabase
+      .from("workouts")
+      .select("id")
+      .eq("athlete_id", targetAthleteId)
+      .order("created_at", { ascending: false })
+      .limit(1),
+    8000,
+    `SELECT public.workouts (${targetAthleteId})`
+  );
+
+  if (lookupError) {
+    console.error(
+      "[LPS Sync Push Error] Falha ao consultar public.workouts:",
+      lookupError
+    );
+    throw lookupError;
+  }
+
+  const existingId =
+    !payload.createNewCopy && existingRows?.[0]?.id
+      ? String(existingRows[0].id)
+      : payload.workoutId && SYNC_UUID_REGEX.test(payload.workoutId)
+        ? payload.workoutId
+        : undefined;
+
+  if (!payload.createNewCopy && existingId && existingRows && existingRows.length > 0) {
+    const { error: updateErr } = await withSyncTimeout(
+      supabase
+        .from("workouts")
+        .update({
+          athlete_id: targetAthleteId,
+          name: workoutName,
+          content: payload.content,
+        })
+        .eq("id", existingId),
+      10000,
+      `UPDATE public.workouts (${workoutName})`
+    );
+
+    if (updateErr) {
+      console.error(
+        "[LPS Sync Push Error] Falha no UPDATE de public.workouts:",
+        updateErr
+      );
+      throw updateErr;
+    }
+    return;
+  }
+
+  const insertBody: Record<string, unknown> = {
+    athlete_id: targetAthleteId,
+    name: workoutName,
+    content: payload.content,
+  };
+  if (existingId && !payload.createNewCopy) {
+    insertBody.id = existingId;
+  }
+
+  const { error: upsertErr } = await withSyncTimeout(
+    supabase.from("workouts").upsert(insertBody, { onConflict: "id" }),
+    10000,
+    `UPSERT public.workouts (${workoutName})`
+  );
+
+  if (upsertErr) {
+    console.error(
+      "[LPS Sync Push Error] Falha no UPSERT de public.workouts:",
+      upsertErr
+    );
+    throw upsertErr;
+  }
+}
+
 async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
   if (!isBrowser()) {
     return { flushedCount: 0, remainingCount: 0, error: null };
@@ -1123,16 +1292,12 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
       .orderBy("createdAt")
       .toArray();
 
-    // Authenticate current session
-    let user = (await supabase.auth.getSession()).data?.session?.user ?? null;
-    if (!user) {
-      const authRes = await withSyncTimeout(
-        supabase.auth.getUser(),
-        10000,
-        "Validação de sessão Supabase (auth.getUser)"
-      ).catch(() => ({ data: { user: null }, error: null }));
-      user = authRes.data?.user ?? null;
-    }
+    // Validação leve de sessão com timeout curto (sem travar em redes instáveis)
+    await withSyncTimeout(
+      supabase.auth.getSession(),
+      3000,
+      "Leitura rápida de sessão Supabase"
+    ).catch(() => null);
 
     // Prepare local fallback map (never stored in auth cookies)
     let currentLocalWorkoutsMap: Record<
@@ -1166,6 +1331,13 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
 
         if (item.mutationType.startsWith("exercise_log_")) {
           await flushSingleExerciseLogMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
+        if (item.mutationType === "workout_upsert") {
+          await flushSingleWorkoutPrescriptionMutation(supabase, item);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;

@@ -1,6 +1,13 @@
-import { cacheWorkoutLocally } from "@/lib/dexie";
+import {
+  cacheWorkoutLocally,
+  enqueueOfflineWorkoutPrescriptionMutation,
+  flushOfflineQueueToSupabase,
+  getOfflineFactoryFloorSnapshot,
+  lpsOfflineDb,
+} from "@/lib/dexie";
 import { buildOfflineBiomechanicsSvgDataUrl } from "@/lib/media-catalog";
 import { createClient } from "@/lib/supabase/client";
+import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
 import type { ExercisePrescription, WorkoutRecord } from "@/types/lps";
 
 export interface BaseExerciseTemplate {
@@ -269,88 +276,133 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
   exercises: ExercisePrescription[];
   totalWorkoutsCount: number;
 }> {
-  const supabase = createClient();
-  if (!supabase || !athleteId) {
+  if (!athleteId) {
     return { workout: null, exercises: [], totalWorkoutsCount: 0 };
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return { workout: null, exercises: [], totalWorkoutsCount: 0 };
-  }
-
+  const trainerId = readCachedTrainerProfile()?.id ?? "";
   const metaMap: WorkoutsMetadataMap = readLocalFallbackWorkouts();
 
-  // 1. Try querying public.workouts in PostgreSQL (JSONB content architecture)
-  const { data: workoutRows, error: workoutErr } = await supabase
-    .from("workouts")
-    .select("*")
-    .eq("athlete_id", athleteId)
-    .order("created_at", { ascending: false })
-    .limit(1);
+  // 1. Leitura local imediata (Dexie IndexedDB + localStorage) — zero dependência de rede
+  const localSnap = await getOfflineFactoryFloorSnapshot(athleteId);
+  const localStored = metaMap[athleteId];
+  const localWorkout: WorkoutRecord | null =
+    localSnap.workout ?? localStored?.workout ?? null;
+  const localExercises: ExercisePrescription[] =
+    localSnap.exercises.length > 0
+      ? localSnap.exercises
+      : [...(localStored?.exercises ?? [])].sort((a, b) => a.order - b.order);
 
-  if (!workoutErr && workoutRows && workoutRows.length > 0) {
-    const first = workoutRows[0] as Record<string, unknown>;
-    const activeWorkout: WorkoutRecord = {
-      id: String(first.id),
-      athlete_id: String(first.athlete_id ?? athleteId),
-      trainer_id: String(first.trainer_id ?? user.id),
-      title: String(
-        first.name ?? first.title ?? "Microciclo A • Hipertrofia & Força"
-      ),
-      status: first.status === "arquivado" ? "arquivado" : "ativo",
-      created_at: String(first.created_at ?? new Date().toISOString()),
-    };
+  const isOnline =
+    typeof navigator !== "undefined" ? navigator.onLine : true;
+  const supabase = createClient();
 
-    const rawContent = first.content as
-      | { exercises?: unknown[]; workoutTitle?: string }
-      | null
-      | undefined;
-
-    let mappedExercises: ExercisePrescription[] = [];
-
-    if (rawContent && Array.isArray(rawContent.exercises)) {
-      mappedExercises = rawContent.exercises
-        .map((row, idx) =>
-          mapExerciseRow(row as Record<string, unknown>, idx)
-        )
-        .sort((a, b) => a.order - b.order);
-    } else if (metaMap[athleteId]?.exercises?.length) {
-      mappedExercises = [...metaMap[athleteId].exercises].sort(
-        (a, b) => a.order - b.order
-      );
+  if (!isOnline || !supabase) {
+    if (localWorkout) {
+      return {
+        workout: localWorkout,
+        exercises: localExercises,
+        totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
+      };
     }
 
-    const { count } = await supabase
-      .from("workouts")
-      .select("*", { count: "exact", head: true });
+    const offlineNewWorkout: WorkoutRecord = {
+      id:
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `wrk-${Date.now()}`,
+      athlete_id: athleteId,
+      trainer_id: trainerId,
+      title: "Microciclo A • Hipertrofia & Força",
+      status: "ativo",
+      created_at: new Date().toISOString(),
+    };
 
     await syncMetadataBundle(athleteId, {
-      workout: activeWorkout,
-      exercises: mappedExercises,
+      workout: offlineNewWorkout,
+      exercises: [],
     });
 
     return {
-      workout: activeWorkout,
-      exercises: mappedExercises,
-      totalWorkoutsCount: count ?? 1,
+      workout: offlineNewWorkout,
+      exercises: [],
+      totalWorkoutsCount: Object.keys(metaMap).length + 1,
     };
   }
 
-  // 2. Fallback to user_metadata.lps_workouts if SQL migration hasn't been executed yet
-  if (metaMap[athleteId]) {
-    const stored = metaMap[athleteId];
-    const sorted = [...(stored.exercises ?? [])].sort(
-      (a, b) => a.order - b.order
-    );
-    await cacheWorkoutLocally(stored.workout, sorted);
+  // Se houver prescrição offline pendente na syncQueue para este aluno, preserva o estado local (Last-Write-Wins)
+  const pendingWorkoutMutation = await lpsOfflineDb.syncQueue
+    .get(`sync-workout-${athleteId}`)
+    .catch(() => undefined);
+
+  if (pendingWorkoutMutation && localWorkout) {
+    void flushOfflineQueueToSupabase().catch(() => {});
     return {
-      workout: stored.workout,
-      exercises: sorted,
-      totalWorkoutsCount: Object.keys(metaMap).length,
+      workout: localWorkout,
+      exercises: localExercises,
+      totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
+    };
+  }
+
+  try {
+    // 2. Consulta remota em public.workouts (sem bloquear em auth.getUser)
+    const { data: workoutRows, error: workoutErr } = await supabase
+      .from("workouts")
+      .select("*")
+      .eq("athlete_id", athleteId)
+      .order("created_at", { ascending: false })
+      .limit(1);
+
+    if (!workoutErr && workoutRows && workoutRows.length > 0) {
+      const first = workoutRows[0] as Record<string, unknown>;
+      const activeWorkout: WorkoutRecord = {
+        id: String(first.id),
+        athlete_id: String(first.athlete_id ?? athleteId),
+        trainer_id: String(first.trainer_id ?? trainerId),
+        title: String(
+          first.name ?? first.title ?? "Microciclo A • Hipertrofia & Força"
+        ),
+        status: first.status === "arquivado" ? "arquivado" : "ativo",
+        created_at: String(first.created_at ?? new Date().toISOString()),
+      };
+
+      const rawContent = first.content as
+        | { exercises?: unknown[]; workoutTitle?: string }
+        | null
+        | undefined;
+
+      let mappedExercises: ExercisePrescription[] = [];
+
+      if (rawContent && Array.isArray(rawContent.exercises)) {
+        mappedExercises = rawContent.exercises
+          .map((row, idx) =>
+            mapExerciseRow(row as Record<string, unknown>, idx)
+          )
+          .sort((a, b) => a.order - b.order);
+      } else if (localExercises.length > 0) {
+        mappedExercises = localExercises;
+      }
+
+      await syncMetadataBundle(athleteId, {
+        workout: activeWorkout,
+        exercises: mappedExercises,
+      });
+
+      return {
+        workout: activeWorkout,
+        exercises: mappedExercises,
+        totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
+      };
+    }
+  } catch (err) {
+    console.warn("[LPS Workouts] Falha no pull remoto, usando cache local:", err);
+  }
+
+  if (localWorkout) {
+    return {
+      workout: localWorkout,
+      exercises: localExercises,
+      totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
     };
   }
 
@@ -360,24 +412,50 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
         ? crypto.randomUUID()
         : `wrk-${Date.now()}`,
     athlete_id: athleteId,
-    trainer_id: user.id,
+    trainer_id: trainerId,
     title: "Microciclo A • Hipertrofia & Força",
     status: "ativo",
     created_at: new Date().toISOString(),
   };
 
-  const initialBundle: StoredWorkoutMeta = {
+  await syncMetadataBundle(athleteId, {
     workout: newFallbackWorkout,
     exercises: [],
-  };
-
-  await syncMetadataBundle(athleteId, initialBundle);
+  });
 
   return {
     workout: newFallbackWorkout,
     exercises: [],
     totalWorkoutsCount: Object.keys(metaMap).length + 1,
   };
+}
+
+async function queueWorkoutSyncInBackground(
+  workout: WorkoutRecord,
+  exercises: ExercisePrescription[]
+): Promise<void> {
+  await enqueueOfflineWorkoutPrescriptionMutation({
+    workout,
+    payload: {
+      workoutId: workout.id,
+      selectedAthleteId: workout.athlete_id,
+      name: workout.title || "Microciclo A • Hipertrofia & Força",
+      content: {
+        workoutTitle: workout.title || "Microciclo A • Hipertrofia & Força",
+        athleteId: workout.athlete_id,
+        athleteName: "",
+        blocks: [],
+        exercises,
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  });
+
+  if (typeof navigator !== "undefined" && navigator.onLine) {
+    void flushOfflineQueueToSupabase().catch((err) => {
+      console.error("[LPS Workouts] Erro no push em background:", err);
+    });
+  }
 }
 
 export async function addExerciseToSupabaseWorkout(params: {
@@ -389,7 +467,6 @@ export async function addExerciseToSupabaseWorkout(params: {
   updatedList: ExercisePrescription[];
 }> {
   const { workout, currentExercises, template } = params;
-  const supabase = createClient();
   const nextOrder = currentExercises.length;
 
   const defaultImageUrl =
@@ -422,103 +499,13 @@ export async function addExerciseToSupabaseWorkout(params: {
     imageUrl: defaultImageUrl,
   };
 
-  if (!supabase) {
-    const updatedList = [...currentExercises, optimisticExercise];
-    return { exercise: optimisticExercise, updatedList };
-  }
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (user) {
-    const { data: insertedRow, error } = await supabase
-      .from("exercises")
-      .insert({
-        workout_id: workout.id,
-        athlete_id: workout.athlete_id,
-        trainer_id: user.id,
-        name: template.name,
-        muscle_group: template.muscleGroup,
-        order_index: nextOrder,
-        sets: template.sets,
-        reps: template.reps,
-        load_kg: template.loadKg,
-        rest_seconds: template.restSeconds,
-        cadence: template.cadence,
-        rpe_target: template.rpeTarget,
-        completed_in_gym: false,
-        video_id: template.videoId ?? null,
-        image_url: defaultImageUrl,
-      })
-      .select("*")
-      .single();
-
-    if (!error && insertedRow) {
-      const savedExercise = mapExerciseRow(
-        insertedRow as Record<string, unknown>,
-        nextOrder
-      );
-      const mergedSaved: ExercisePrescription = {
-        ...savedExercise,
-        videoId: savedExercise.videoId ?? optimisticExercise.videoId,
-        imageUrl: savedExercise.imageUrl ?? optimisticExercise.imageUrl,
-      };
-      const updatedList = [...currentExercises, mergedSaved];
-      await syncMetadataBundle(workout.athlete_id, {
-        workout,
-        exercises: updatedList,
-      });
-      return { exercise: mergedSaved, updatedList };
-    }
-
-    if (error && isMissingTableOrColumnError(error)) {
-      // Retry without optional media columns if migration hasn't been executed on remote DB yet
-      const { data: fallbackRow, error: fallbackErr } = await supabase
-        .from("exercises")
-        .insert({
-          workout_id: workout.id,
-          athlete_id: workout.athlete_id,
-          trainer_id: user.id,
-          name: template.name,
-          muscle_group: template.muscleGroup,
-          order_index: nextOrder,
-          sets: template.sets,
-          reps: template.reps,
-          load_kg: template.loadKg,
-          rest_seconds: template.restSeconds,
-          cadence: template.cadence,
-          rpe_target: template.rpeTarget,
-          completed_in_gym: false,
-        })
-        .select("*")
-        .single();
-
-      if (!fallbackErr && fallbackRow) {
-        const savedCore = mapExerciseRow(
-          fallbackRow as Record<string, unknown>,
-          nextOrder
-        );
-        const enriched: ExercisePrescription = {
-          ...savedCore,
-          videoId: optimisticExercise.videoId,
-          imageUrl: optimisticExercise.imageUrl,
-        };
-        const updatedList = [...currentExercises, enriched];
-        await syncMetadataBundle(workout.athlete_id, {
-          workout,
-          exercises: updatedList,
-        });
-        return { exercise: enriched, updatedList };
-      }
-    }
-  }
-
   const updatedList = [...currentExercises, optimisticExercise];
   await syncMetadataBundle(workout.athlete_id, {
     workout,
     exercises: updatedList,
   });
+
+  void queueWorkoutSyncInBackground(workout, updatedList);
   return { exercise: optimisticExercise, updatedList };
 }
 
@@ -527,37 +514,18 @@ export async function persistExercisesOrderInSupabase(params: {
   orderedExercises: ExercisePrescription[];
 }): Promise<void> {
   const { workout, orderedExercises } = params;
-  const supabase = createClient();
 
   const normalized = orderedExercises.map((item, idx) => ({
     ...item,
     order: idx,
   }));
 
-  if (!supabase) return;
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) return;
-
-  await Promise.all(
-    normalized.map((exercise, index) =>
-      supabase
-        .from("exercises")
-        .update({
-          order_index: index,
-          superset_id: exercise.supersetId ?? null,
-        })
-        .eq("id", exercise.id)
-    )
-  );
-
   await syncMetadataBundle(workout.athlete_id, {
     workout,
     exercises: normalized,
   });
+
+  void queueWorkoutSyncInBackground(workout, normalized);
 }
 
 export async function updateExerciseVariablesInSupabase(params: {
@@ -565,60 +533,14 @@ export async function updateExerciseVariablesInSupabase(params: {
   exercise: ExercisePrescription;
   allExercises: ExercisePrescription[];
 }): Promise<void> {
-  const { workout, exercise, allExercises } = params;
-  const supabase = createClient();
-  if (!supabase) return;
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return;
-
-  const { error } = await supabase
-    .from("exercises")
-    .update({
-      name: exercise.name,
-      muscle_group: exercise.muscleGroup,
-      sets: exercise.sets,
-      reps: exercise.reps,
-      load_kg: exercise.loadKg,
-      rest_seconds: exercise.restSeconds,
-      cadence: exercise.cadence,
-      rpe_target: exercise.rpeTarget,
-      completed_in_gym: Boolean(exercise.completedInGym),
-      superset_id: exercise.supersetId ?? null,
-      video_id: exercise.videoId ?? null,
-      image_url: exercise.imageUrl ?? null,
-    })
-    .eq("id", exercise.id);
-
-  if (error && isMissingTableOrColumnError(error)) {
-    // Fallback to updating core columns if video_id/image_url migration is pending
-    await supabase
-      .from("exercises")
-      .update({
-        name: exercise.name,
-        muscle_group: exercise.muscleGroup,
-        sets: exercise.sets,
-        reps: exercise.reps,
-        load_kg: exercise.loadKg,
-        rest_seconds: exercise.restSeconds,
-        cadence: exercise.cadence,
-        rpe_target: exercise.rpeTarget,
-        completed_in_gym: Boolean(exercise.completedInGym),
-      })
-      .eq("id", exercise.id);
-  } else if (error) {
-    console.error(
-      "[LPS Workouts] Erro ao atualizar variáveis em public.exercises:",
-      error
-    );
-  }
+  const { workout, allExercises } = params;
 
   await syncMetadataBundle(workout.athlete_id, {
     workout,
     exercises: allExercises,
   });
+
+  void queueWorkoutSyncInBackground(workout, allExercises);
 }
 
 export async function removeExerciseFromSupabaseWorkout(params: {
@@ -626,19 +548,12 @@ export async function removeExerciseFromSupabaseWorkout(params: {
   exerciseId: string;
   remainingExercises: ExercisePrescription[];
 }): Promise<void> {
-  const { workout, exerciseId, remainingExercises } = params;
-  const supabase = createClient();
-  if (!supabase) return;
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return;
-
-  await supabase.from("exercises").delete().eq("id", exerciseId);
+  const { workout, remainingExercises } = params;
 
   await syncMetadataBundle(workout.athlete_id, {
     workout,
     exercises: remainingExercises,
   });
+
+  void queueWorkoutSyncInBackground(workout, remainingExercises);
 }

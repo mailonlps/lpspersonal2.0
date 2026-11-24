@@ -23,7 +23,13 @@ import {
   fetchAthletesFromSupabase,
   notifyAthleteSelected,
 } from "@/lib/supabase/athletes";
+import { getOfflineAthletes } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
+import {
+  clearCachedTrainerProfile,
+  readCachedTrainerProfile,
+  resolveOfflineSafeTrainerSession,
+} from "@/lib/supabase/offline-auth";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -98,24 +104,45 @@ export function MobileHeaderDrawer({
     }
   }, [athleteSelection?.athletes, athleteSelection?.selectedAthleteId]);
 
-  // Hydrate authenticated trainer profile and listen to global athlete events
+  // Hydrate authenticated trainer profile and listen to global athlete events (Offline-Safe)
   useEffect(() => {
-    const supabase = createClient();
     let isMounted = true;
 
-    async function hydrateMobileDrawer() {
-      if (supabase) {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
+    const cachedTrainer = readCachedTrainerProfile();
+    if (cachedTrainer) {
+      setTrainerInfo({
+        name: cachedTrainer.trainerName,
+        initials: cachedTrainer.initials,
+        subtitle: cachedTrainer.email || "Sessão Autenticada",
+      });
+    }
 
-        if (isMounted && user) {
-          const metaName =
-            typeof user.user_metadata?.full_name === "string"
-              ? user.user_metadata.full_name
-              : undefined;
-          setTrainerInfo(extractTrainerDisplay(user.email, metaName));
-        }
+    async function hydrateMobileDrawer() {
+      const localActive = await getOfflineAthletes("ativo").catch(() => []);
+      if (isMounted && localActive.length > 0) {
+        setAthletesList(localActive);
+        setAthletesCount(localActive.length);
+      }
+
+      const { profile } = await resolveOfflineSafeTrainerSession();
+      if (isMounted && profile) {
+        setTrainerInfo({
+          name: profile.trainerName,
+          initials: profile.initials,
+          subtitle: profile.email || "Sessão Autenticada",
+        });
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return;
+      }
+
+      const remoteRecords = await fetchAthletesFromSupabase();
+      if (isMounted && remoteRecords.length > 0) {
+        setAthletesList(remoteRecords);
+        setAthletesCount(
+          remoteRecords.filter((item) => item.status === "ativo").length
+        );
       }
     }
 
@@ -126,11 +153,10 @@ export function MobileHeaderDrawer({
       if (typeof customEvent.detail?.count === "number") {
         setAthletesCount(customEvent.detail.count);
       }
-      void fetchAthletesFromSupabase().then((records) => {
+      void getOfflineAthletes("ativo").then((localActive) => {
         if (!isMounted) return;
-        setAthletesList(records);
-        const activeOnly = records.filter((item) => item.status === "ativo");
-        setAthletesCount(activeOnly.length);
+        setAthletesList(localActive);
+        setAthletesCount(localActive.length);
       });
     }
 
@@ -172,9 +198,16 @@ export function MobileHeaderDrawer({
     if (isSigningOut) return;
     setIsSigningOut(true);
 
+    clearCachedTrainerProfile();
+
     const supabase = createClient();
     if (supabase) {
-      await supabase.auth.signOut();
+      const isOnline =
+        typeof navigator !== "undefined" ? navigator.onLine : true;
+      await Promise.race([
+        supabase.auth.signOut({ scope: isOnline ? "global" : "local" }),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]).catch(() => {});
     }
 
     try {
@@ -189,8 +222,7 @@ export function MobileHeaderDrawer({
     }
 
     setIsDrawerOpen(false);
-    router.push("/auth");
-    router.refresh();
+    router.replace("/auth");
   }
 
   const activeAthletes = athletesList.filter((item) => item.status === "ativo");
@@ -199,7 +231,9 @@ export function MobileHeaderDrawer({
     ? "Atletas & Alunos"
     : pathname?.startsWith("/factory-floor")
       ? "Chão de Fábrica"
-      : "Sala de Comando";
+      : pathname?.startsWith("/loads")
+        ? "Cargas & Progressão"
+        : "Sala de Comando";
 
   return (
     <>

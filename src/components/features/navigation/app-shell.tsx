@@ -11,7 +11,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { DesktopSidebar } from "@/components/features/navigation/desktop-sidebar";
 import { MobileBottomBar } from "@/components/features/navigation/mobile-bottom-bar";
 import { MobileHeaderDrawer } from "@/components/features/navigation/mobile-header-drawer";
@@ -26,7 +26,11 @@ import {
   resolvePreferredAthleteId,
   saveSelectedAthleteId,
 } from "@/lib/supabase/athletes";
-import { flushOfflineQueueToSupabase } from "@/lib/dexie";
+import { resolveOfflineSafeTrainerSession } from "@/lib/supabase/offline-auth";
+import {
+  flushOfflineQueueToSupabase,
+  getOfflineAthletes,
+} from "@/lib/dexie";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -59,6 +63,7 @@ interface AppShellProps {
 
 export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
   const isFullScreenRoute = pathname?.startsWith("/auth");
 
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("expanded");
@@ -72,7 +77,45 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     resolvePreferredAthleteId(initialAthletes)
   );
 
+  // Proteção de sessão resiliente Offline-First (nunca bloqueia nem expulsa sem rede)
+  useEffect(() => {
+    if (isFullScreenRoute) return;
+    let active = true;
+
+    void resolveOfflineSafeTrainerSession().then(({ isAuthenticated }) => {
+      if (!active) return;
+      if (!isAuthenticated) {
+        router.replace("/auth");
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [isFullScreenRoute, pathname, router]);
+
   const refreshAthletes = useCallback(async () => {
+    // 1. Leitura local imediata do IndexedDB (0ms, funciona em modo avião)
+    const localActive = await getOfflineAthletes("ativo").catch(() => []);
+    if (localActive.length > 0) {
+      const dedupedLocal = deduplicateAndSortAthletes(localActive);
+      setAthletes((prev) =>
+        areAthleteListsEqual(prev, dedupedLocal) ? prev : dedupedLocal
+      );
+      setSelectedAthleteId((prev) => {
+        const preferred = resolvePreferredAthleteId(dedupedLocal, prev);
+        if (preferred) {
+          saveSelectedAthleteId(preferred);
+        }
+        return preferred;
+      });
+    }
+
+    // 2. Pull em background somente quando online
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      return;
+    }
+
     const remoteAthletes = await fetchAthletesFromSupabase();
     const deduped = deduplicateAndSortAthletes(remoteAthletes);
     setAthletes((prev) => {
@@ -110,7 +153,11 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     if (initialAthletes.length > 0) {
       const dedupedInitial = deduplicateAndSortAthletes(initialAthletes);
       setAthletes((prev) =>
-        prev.length === 0 ? dedupedInitial : areAthleteListsEqual(prev, dedupedInitial) ? prev : dedupedInitial
+        prev.length === 0
+          ? dedupedInitial
+          : areAthleteListsEqual(prev, dedupedInitial)
+            ? prev
+            : dedupedInitial
       );
       const preferred = resolvePreferredAthleteId(
         dedupedInitial,
@@ -125,7 +172,7 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     }
   }, [initialAthletes]);
 
-  // Hydrate active athletes from Supabase on mount and listen to global events
+  // Hydrate active athletes from Dexie first, then Supabase in background
   useEffect(() => {
     void refreshAthletes();
 
@@ -148,7 +195,12 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     }
 
     function handleAthletesUpdated() {
-      void refreshAthletes();
+      void getOfflineAthletes("ativo").then((localActive) => {
+        const deduped = deduplicateAndSortAthletes(localActive);
+        setAthletes((prev) =>
+          areAthleteListsEqual(prev, deduped) ? prev : deduped
+        );
+      });
     }
 
     function handleOnline() {
@@ -265,7 +317,6 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
   return (
     <AthleteSelectionContext.Provider value={contextValue}>
       <div className="relative flex min-h-screen w-full max-w-full flex-col overflow-x-hidden lg:flex-row">
-        {/* Desktop Navigation: 3-State Sidebar ("Expandido", "Colapsado", "Oculto / Modo Zen") */}
         <DesktopSidebar
           sidebarMode={sidebarMode}
           lastVisibleMode={lastVisibleMode}
@@ -275,10 +326,8 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
           onRestoreSidebar={handleRestoreSidebar}
         />
 
-        {/* Mobile Header + Left Slide-over Drawer (lg:hidden - Zero impact on Desktop Sidebar) */}
         <MobileHeaderDrawer initialAthletes={initialAthletes} />
 
-        {/* Elastic Main Workspace Container (Zero Horizontal Overflow) */}
         <main
           className={cn(
             "flex-1 w-full min-w-0 overflow-x-hidden pb-28 transition-[padding] duration-300 ease-in-out lg:pb-10",
@@ -292,7 +341,6 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
           </div>
         </main>
 
-        {/* Mobile Navigation: Fixed Bottom Tab Bar ("Chão de Fábrica") */}
         <MobileBottomBar />
       </div>
     </AthleteSelectionContext.Provider>

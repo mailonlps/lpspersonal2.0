@@ -45,7 +45,10 @@ import {
   updateAthleteStatusInSupabase,
 } from "@/lib/supabase/athletes";
 import { cleanupLegacyUserMetadataIfNeeded } from "@/lib/supabase/client";
-import { setLastSelectedAthleteOffline } from "@/lib/dexie";
+import {
+  getOfflineAthletes,
+  setLastSelectedAthleteOffline,
+} from "@/lib/dexie";
 import {
   getLocalIsoDate,
   upsertExerciseLogOfflineFirst,
@@ -138,10 +141,12 @@ export function SplitWorkspace({
     }
   }, [athleteSelection?.athletes, athleteSelection?.selectedAthleteId]);
 
-  // Hydrate latest athletes from Supabase browser client on mount
+  // Limpeza em background apenas quando online
   useEffect(() => {
     const cleanupTimer = window.setTimeout(() => {
-      void cleanupLegacyUserMetadataIfNeeded();
+      if (typeof navigator !== "undefined" && navigator.onLine) {
+        void cleanupLegacyUserMetadataIfNeeded();
+      }
     }, 1500);
     return () => window.clearTimeout(cleanupTimer);
   }, []);
@@ -149,7 +154,24 @@ export function SplitWorkspace({
   useEffect(() => {
     let active = true;
 
-    fetchAthletesFromSupabase().then((remoteAthletes) => {
+    async function hydrateWorkspaceAthletes() {
+      const localActive = await getOfflineAthletes("ativo").catch(() => []);
+      if (active && localActive.length > 0) {
+        setAthletes(localActive);
+        setSelectedAthleteId((prev) => {
+          const preferred = resolvePreferredAthleteId(localActive, prev);
+          if (preferred) {
+            saveSelectedAthleteId(preferred);
+          }
+          return preferred;
+        });
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return;
+      }
+
+      const remoteAthletes = await fetchAthletesFromSupabase();
       if (!active || remoteAthletes.length === 0) return;
       setAthletes(remoteAthletes);
       athleteSelection?.setAthletes(remoteAthletes);
@@ -160,11 +182,9 @@ export function SplitWorkspace({
         }
         return preferred;
       });
-      const activeTotal = remoteAthletes.filter(
-        (item) => item.status === "ativo"
-      ).length;
-      notifyAthletesUpdated(activeTotal);
-    });
+    }
+
+    void hydrateWorkspaceAthletes();
 
     function handleExternalAthleteSelected(event: Event) {
       const customEvent = event as CustomEvent<{
