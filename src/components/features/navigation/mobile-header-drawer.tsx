@@ -319,9 +319,12 @@ export function MobileHeaderDrawer({
                         ? pathname?.startsWith("/factory-floor")
                         : item.id === "students"
                           ? pathname?.startsWith("/athletes")
-                          : item.id === "command-center" &&
-                            !pathname?.startsWith("/factory-floor") &&
-                            !pathname?.startsWith("/athletes");
+                          : item.id === "periodization"
+                            ? pathname?.startsWith("/loads")
+                            : item.id === "command-center" &&
+                              !pathname?.startsWith("/factory-floor") &&
+                              !pathname?.startsWith("/athletes") &&
+                              !pathname?.startsWith("/loads");
 
                     const dynamicBadge =
                       item.id === "students"

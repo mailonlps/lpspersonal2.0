@@ -14,7 +14,9 @@ export function MobileBottomBar() {
     ? "gym-floor"
     : pathname?.startsWith("/athletes")
       ? "students"
-      : "command-center";
+      : pathname?.startsWith("/loads")
+        ? "periodization"
+        : "command-center";
 
   function handleNavigate(href: string) {
     router.push(href);

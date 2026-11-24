@@ -69,6 +69,22 @@ export interface ExercisePrescription {
   imageUrl?: string | null;
 }
 
+export interface ExerciseLogRecord {
+  id: string;
+  athlete_id: string;
+  workout_id?: string | null;
+  exercise_id?: string | null;
+  exercise_name: string;
+  load_kg: number;
+  sets: number;
+  reps: string;
+  volume_kg: number;
+  performed_date: string;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface YouTubeSearchVideoItem {
   videoId: string;
   title: string;

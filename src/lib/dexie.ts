@@ -2,6 +2,7 @@ import Dexie, { type EntityTable } from "dexie";
 import { createClient } from "@/lib/supabase/client";
 import type {
   AthleteRecord,
+  ExerciseLogRecord,
   ExercisePrescription,
   WorkoutRecord,
 } from "@/types/lps";
@@ -21,6 +22,10 @@ export interface OfflineExerciseRecord extends ExercisePrescription {
   updatedAt: number;
 }
 
+export interface OfflineExerciseLogRecord extends ExerciseLogRecord {
+  updatedAt: number;
+}
+
 export type OfflineMutationType =
   | "toggle_complete"
   | "adjust_load"
@@ -29,17 +34,21 @@ export type OfflineMutationType =
   | "athlete_update"
   | "athlete_archive"
   | "athlete_restore"
-  | "athlete_delete";
+  | "athlete_delete"
+  | "exercise_log_upsert"
+  | "exercise_log_delete";
 
 export interface OfflineSyncMutation {
   id: string;
   workoutId?: string;
   athleteId?: string;
   exerciseId?: string;
+  exerciseLogId?: string;
   mutationType: OfflineMutationType;
   exerciseSnapshot?: ExercisePrescription;
   workoutSnapshot?: WorkoutRecord;
   athleteSnapshot?: AthleteRecord;
+  exerciseLogSnapshot?: ExerciseLogRecord;
   createdAt: number;
 }
 
@@ -66,6 +75,7 @@ class LpsPersonalOfflineDatabase extends Dexie {
   athletes!: EntityTable<OfflineAthleteRecord, "id">;
   workouts!: EntityTable<OfflineWorkoutRecord, "id">;
   exercises!: EntityTable<OfflineExerciseRecord, "id">;
+  exerciseLogs!: EntityTable<OfflineExerciseLogRecord, "id">;
   syncQueue!: EntityTable<OfflineSyncMutation, "id">;
   meta!: EntityTable<OfflineKeyValue, "key">;
   mediaCache!: EntityTable<OfflineMediaCacheRecord, "exerciseId">;
@@ -92,6 +102,17 @@ class LpsPersonalOfflineDatabase extends Dexie {
       workouts: "id, athlete_id, trainer_id, status, updatedAt",
       exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
       syncQueue: "id, athleteId, workoutId, exerciseId, createdAt",
+      meta: "key",
+      mediaCache: "exerciseId, updatedAt",
+    });
+    this.version(4).stores({
+      athletes: "id, trainer_id, status, updatedAt",
+      workouts: "id, athlete_id, trainer_id, status, updatedAt",
+      exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
+      exerciseLogs:
+        "id, athlete_id, [athlete_id+exercise_name+performed_date], exercise_name, performed_date, updatedAt",
+      syncQueue:
+        "id, athleteId, workoutId, exerciseId, exerciseLogId, createdAt",
       meta: "key",
       mediaCache: "exerciseId, updatedAt",
     });
@@ -379,6 +400,119 @@ export async function enqueueOfflineAthleteMutation(params: {
     });
   } catch (err) {
     console.error("[LPS Dexie] Erro ao enfileirar mutação de atleta:", err);
+  }
+}
+
+export function buildExerciseLogNaturalKey(
+  athleteId: string,
+  exerciseName: string,
+  performedDate: string
+): string {
+  return `${athleteId.trim()}::${exerciseName.trim()}::${performedDate.trim()}`;
+}
+
+export async function getOfflineExerciseLogs(
+  athleteId?: string
+): Promise<ExerciseLogRecord[]> {
+  if (!isBrowser()) return [];
+  try {
+    const records = athleteId
+      ? await lpsOfflineDb.exerciseLogs
+          .where("athlete_id")
+          .equals(athleteId)
+          .toArray()
+      : await lpsOfflineDb.exerciseLogs.toArray();
+
+    return records.sort((a, b) => {
+      const dateCmp = b.performed_date.localeCompare(a.performed_date);
+      if (dateCmp !== 0) return dateCmp;
+      const updatedCmp = (b.updated_at || "").localeCompare(a.updated_at || "");
+      if (updatedCmp !== 0) return updatedCmp;
+      return a.exercise_name.localeCompare(b.exercise_name, "pt-BR");
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao ler exerciseLogs do IndexedDB:", err);
+    return [];
+  }
+}
+
+export async function findOfflineExerciseLogByNaturalKey(params: {
+  athleteId: string;
+  exerciseName: string;
+  performedDate: string;
+}): Promise<ExerciseLogRecord | null> {
+  if (!isBrowser()) return null;
+  try {
+    const cleanName = params.exerciseName.trim();
+    const cleanDate = params.performedDate.trim();
+    const match = await lpsOfflineDb.exerciseLogs
+      .where("[athlete_id+exercise_name+performed_date]")
+      .equals([params.athleteId, cleanName, cleanDate])
+      .first();
+    return match ?? null;
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao buscar exerciseLog por chave natural:",
+      err
+    );
+    return null;
+  }
+}
+
+export async function enqueueOfflineExerciseLogMutation(params: {
+  log: ExerciseLogRecord;
+  mutationType: "exercise_log_upsert" | "exercise_log_delete";
+}): Promise<void> {
+  if (!isBrowser()) return;
+  const { log, mutationType } = params;
+  const now = Date.now();
+  const cleanName = log.exercise_name.trim();
+  const normalizedLog: ExerciseLogRecord = {
+    ...log,
+    exercise_name: cleanName,
+  };
+
+  try {
+    if (mutationType === "exercise_log_delete") {
+      await lpsOfflineDb.exerciseLogs.delete(normalizedLog.id);
+      // Também remove eventual duplicata local pela chave natural
+      const existingByNatural = await findOfflineExerciseLogByNaturalKey({
+        athleteId: normalizedLog.athlete_id,
+        exerciseName: cleanName,
+        performedDate: normalizedLog.performed_date,
+      });
+      if (existingByNatural) {
+        await lpsOfflineDb.exerciseLogs.delete(existingByNatural.id);
+      }
+    } else {
+      await lpsOfflineDb.exerciseLogs.put({
+        ...normalizedLog,
+        updatedAt: now,
+      });
+    }
+
+    const naturalKey = buildExerciseLogNaturalKey(
+      normalizedLog.athlete_id,
+      cleanName,
+      normalizedLog.performed_date
+    );
+    const queueId = `sync-exlog-${naturalKey}`;
+
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      athleteId: normalizedLog.athlete_id,
+      workoutId: normalizedLog.workout_id ?? undefined,
+      exerciseId: normalizedLog.exercise_id ?? undefined,
+      exerciseLogId: normalizedLog.id,
+      mutationType,
+      exerciseLogSnapshot: normalizedLog,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao enfileirar mutação de histórico de carga:",
+      err
+    );
   }
 }
 
@@ -825,6 +959,134 @@ async function flushSingleAthleteMutation(
   }
 }
 
+const SYNC_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function flushSingleExerciseLogMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const snap = item.exerciseLogSnapshot;
+  const logId = item.exerciseLogId || snap?.id;
+  if (!logId && !snap) return;
+
+  if (item.mutationType === "exercise_log_delete") {
+    const deleteQuery = snap
+      ? supabase
+          .from("exercise_logs")
+          .delete()
+          .eq("athlete_id", snap.athlete_id)
+          .eq("exercise_name", snap.exercise_name.trim())
+          .eq("performed_date", snap.performed_date)
+      : supabase.from("exercise_logs").delete().eq("id", logId as string);
+
+    const { error } = await withSyncTimeout(
+      deleteQuery,
+      10000,
+      `DELETE public.exercise_logs (${snap?.exercise_name ?? logId})`
+    );
+
+    if (error) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no DELETE public.exercise_logs (${snap?.exercise_name ?? logId}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+    return;
+  }
+
+  if (item.mutationType === "exercise_log_upsert") {
+    if (!snap) return;
+
+    if (!SYNC_UUID_REGEX.test(snap.athlete_id)) {
+      const invalidUuidErr = new Error(
+        `athlete_id "${snap.athlete_id}" não é um UUID válido para public.exercise_logs.`
+      );
+      console.error("[LPS Sync Push Error]", invalidUuidErr);
+      throw invalidUuidErr;
+    }
+
+    const safeWorkoutId =
+      snap.workout_id && SYNC_UUID_REGEX.test(snap.workout_id)
+        ? snap.workout_id
+        : null;
+
+    const payload: Record<string, unknown> = {
+      athlete_id: snap.athlete_id,
+      workout_id: safeWorkoutId,
+      exercise_id: snap.exercise_id ?? null,
+      exercise_name: snap.exercise_name.trim(),
+      load_kg: Number(snap.load_kg) || 0,
+      sets: Math.max(1, Math.round(Number(snap.sets) || 1)),
+      reps: String(snap.reps || "8-10"),
+      volume_kg: Number(snap.volume_kg) || 0,
+      performed_date: snap.performed_date,
+      notes: snap.notes ?? null,
+      updated_at: snap.updated_at || new Date().toISOString(),
+    };
+
+    const { data: upsertedRow, error } = await withSyncTimeout(
+      supabase
+        .from("exercise_logs")
+        .upsert(payload, {
+          onConflict: "athlete_id,exercise_name,performed_date",
+        })
+        .select(
+          "id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at"
+        )
+        .single(),
+      10000,
+      `UPSERT public.exercise_logs (${snap.exercise_name} • ${snap.performed_date})`
+    );
+
+    if (error) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.exercise_logs (${snap.exercise_name} • ${snap.performed_date}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+
+    if (upsertedRow) {
+      const serverRow = upsertedRow as Record<string, unknown>;
+      const serverId = String(serverRow.id);
+      if (serverId !== snap.id) {
+        await lpsOfflineDb.exerciseLogs.delete(snap.id);
+      }
+      await lpsOfflineDb.exerciseLogs.put({
+        id: serverId,
+        athlete_id: String(serverRow.athlete_id),
+        workout_id: serverRow.workout_id ? String(serverRow.workout_id) : null,
+        exercise_id: serverRow.exercise_id ? String(serverRow.exercise_id) : null,
+        exercise_name: String(serverRow.exercise_name ?? snap.exercise_name),
+        load_kg: Number(serverRow.load_kg ?? snap.load_kg),
+        sets: Number(serverRow.sets ?? snap.sets),
+        reps: String(serverRow.reps ?? snap.reps),
+        volume_kg: Number(serverRow.volume_kg ?? snap.volume_kg),
+        performed_date: String(
+          serverRow.performed_date ?? snap.performed_date
+        ).slice(0, 10),
+        notes: serverRow.notes ? String(serverRow.notes) : null,
+        created_at: String(serverRow.created_at ?? snap.created_at),
+        updated_at: String(serverRow.updated_at ?? snap.updated_at),
+        updatedAt: Date.now(),
+      });
+    }
+  }
+}
+
 async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
   if (!isBrowser()) {
     return { flushedCount: 0, remainingCount: 0, error: null };
@@ -897,6 +1159,13 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
       try {
         if (item.mutationType.startsWith("athlete_")) {
           await flushSingleAthleteMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
+        if (item.mutationType.startsWith("exercise_log_")) {
+          await flushSingleExerciseLogMutation(supabase, item);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;

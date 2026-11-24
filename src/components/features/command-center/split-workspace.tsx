@@ -47,6 +47,10 @@ import {
 import { cleanupLegacyUserMetadataIfNeeded } from "@/lib/supabase/client";
 import { setLastSelectedAthleteOffline } from "@/lib/dexie";
 import {
+  getLocalIsoDate,
+  upsertExerciseLogOfflineFirst,
+} from "@/lib/supabase/exercise-logs";
+import {
   fetchOrCreateAthleteWorkout,
   updateExerciseVariablesInSupabase,
 } from "@/lib/supabase/workouts";
@@ -299,6 +303,19 @@ export function SplitWorkspace({
         exercise: updatedExercise,
         allExercises: nextList,
       });
+
+      if (updatedExercise.completedInGym && activeWorkout.athlete_id) {
+        void upsertExerciseLogOfflineFirst({
+          athlete_id: activeWorkout.athlete_id,
+          workout_id: activeWorkout.id,
+          exercise_id: updatedExercise.id,
+          exercise_name: updatedExercise.name,
+          load_kg: updatedExercise.loadKg,
+          sets: updatedExercise.sets,
+          reps: updatedExercise.reps,
+          performed_date: getLocalIsoDate(),
+        });
+      }
     }
   }
 
@@ -322,6 +339,19 @@ export function SplitWorkspace({
         exercise: updatedExercise,
         allExercises: nextList,
       });
+
+      if (activeWorkout.athlete_id) {
+        void upsertExerciseLogOfflineFirst({
+          athlete_id: activeWorkout.athlete_id,
+          workout_id: activeWorkout.id,
+          exercise_id: updatedExercise.id,
+          exercise_name: updatedExercise.name,
+          load_kg: updatedExercise.loadKg,
+          sets: updatedExercise.sets,
+          reps: updatedExercise.reps,
+          performed_date: getLocalIsoDate(),
+        });
+      }
     }
   }
 

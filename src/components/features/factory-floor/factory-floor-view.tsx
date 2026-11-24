@@ -44,10 +44,15 @@ import {
   flushOfflineQueueToSupabase,
   getCachedExerciseMediaOffline,
   getOfflineFactoryFloorSnapshot,
+  getPendingOfflineMutationsCount,
   saveExerciseExecutionOfflineFirst,
   setLastSelectedAthleteOffline,
 } from "@/lib/dexie";
 import { fetchAthletesFromSupabase } from "@/lib/supabase/athletes";
+import {
+  getLocalIsoDate,
+  upsertExerciseLogOfflineFirst,
+} from "@/lib/supabase/exercise-logs";
 import { fetchOrCreateAthleteWorkout } from "@/lib/supabase/workouts";
 import type {
   AthleteRecord,
@@ -433,7 +438,27 @@ export function FactoryFloorView({
       mutationType: "toggle_complete",
       forceQueueOnly: !effectiveOnline,
     });
-    setPendingSyncCount(result.pendingSyncCount);
+
+    if (
+      nextCompleted &&
+      activeWorkoutRecord.athlete_id &&
+      activeWorkoutRecord.athlete_id !== "default"
+    ) {
+      await upsertExerciseLogOfflineFirst({
+        athlete_id: activeWorkoutRecord.athlete_id,
+        workout_id: activeWorkoutRecord.id,
+        exercise_id: updatedExercise.id,
+        exercise_name: updatedExercise.name,
+        load_kg: updatedExercise.loadKg,
+        sets: updatedExercise.sets,
+        reps: updatedExercise.reps,
+        performed_date: getLocalIsoDate(),
+        forceQueueOnly: !effectiveOnline,
+      });
+    }
+
+    const totalPending = await getPendingOfflineMutationsCount();
+    setPendingSyncCount(totalPending);
     if (result.error) {
       setSyncErrorMessage(result.error);
     }
@@ -463,8 +488,8 @@ export function FactoryFloorView({
     const activeWorkoutRecord = ensureActiveWorkoutRecord();
     setIsSyncingQueue(effectiveOnline);
 
-    let lastPendingCount = pendingSyncCount;
     let lastError: string | null = null;
+    const todayDate = getLocalIsoDate();
 
     for (const item of block.items) {
       const updatedEx: ExercisePrescription = {
@@ -477,11 +502,29 @@ export function FactoryFloorView({
         mutationType: "toggle_complete",
         forceQueueOnly: !effectiveOnline,
       });
-      lastPendingCount = res.pendingSyncCount;
       if (res.error) lastError = res.error;
+
+      if (
+        nextCompletedState &&
+        activeWorkoutRecord.athlete_id &&
+        activeWorkoutRecord.athlete_id !== "default"
+      ) {
+        await upsertExerciseLogOfflineFirst({
+          athlete_id: activeWorkoutRecord.athlete_id,
+          workout_id: activeWorkoutRecord.id,
+          exercise_id: updatedEx.id,
+          exercise_name: updatedEx.name,
+          load_kg: updatedEx.loadKg,
+          sets: updatedEx.sets,
+          reps: updatedEx.reps,
+          performed_date: todayDate,
+          forceQueueOnly: !effectiveOnline,
+        });
+      }
     }
 
-    setPendingSyncCount(lastPendingCount);
+    const totalPending = await getPendingOfflineMutationsCount();
+    setPendingSyncCount(totalPending);
     if (lastError) setSyncErrorMessage(lastError);
     setIsSyncingQueue(false);
   }
@@ -514,7 +557,26 @@ export function FactoryFloorView({
       mutationType: "adjust_load",
       forceQueueOnly: !effectiveOnline,
     });
-    setPendingSyncCount(result.pendingSyncCount);
+
+    if (
+      activeWorkoutRecord.athlete_id &&
+      activeWorkoutRecord.athlete_id !== "default"
+    ) {
+      await upsertExerciseLogOfflineFirst({
+        athlete_id: activeWorkoutRecord.athlete_id,
+        workout_id: activeWorkoutRecord.id,
+        exercise_id: updatedExercise.id,
+        exercise_name: updatedExercise.name,
+        load_kg: updatedExercise.loadKg,
+        sets: updatedExercise.sets,
+        reps: updatedExercise.reps,
+        performed_date: getLocalIsoDate(),
+        forceQueueOnly: !effectiveOnline,
+      });
+    }
+
+    const totalPending = await getPendingOfflineMutationsCount();
+    setPendingSyncCount(totalPending);
     if (result.error) {
       setSyncErrorMessage(result.error);
     }

@@ -35,7 +35,7 @@ export const LPS_NAV_ITEMS: NavItem[] = [
     id: "periodization",
     label: "Periodização & Carga",
     shortLabel: "Cargas",
-    href: "/",
+    href: "/loads",
     icon: Activity,
   },
   {
