@@ -3,7 +3,13 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 
-const CORE_APP_SHELL_ROUTES = ["/", "/athletes", "/factory-floor", "/loads"];
+const CORE_APP_SHELL_ROUTES = [
+  "/",
+  "/athletes",
+  "/factory-floor",
+  "/loads",
+  "/agenda",
+];
 
 export function PwaManager() {
   const router = useRouter();

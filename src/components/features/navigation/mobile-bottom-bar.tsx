@@ -16,7 +16,9 @@ export function MobileBottomBar() {
       ? "students"
       : pathname?.startsWith("/loads")
         ? "periodization"
-        : "command-center";
+        : pathname?.startsWith("/agenda")
+          ? "schedule"
+          : "command-center";
 
   function handleNavigate(href: string) {
     router.push(href);

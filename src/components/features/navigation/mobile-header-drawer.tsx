@@ -233,7 +233,9 @@ export function MobileHeaderDrawer({
       ? "Chão de Fábrica"
       : pathname?.startsWith("/loads")
         ? "Cargas & Progressão"
-        : "Sala de Comando";
+        : pathname?.startsWith("/agenda")
+          ? "Agenda & Frequência"
+          : "Sala de Comando";
 
   return (
     <>
@@ -355,10 +357,13 @@ export function MobileHeaderDrawer({
                           ? pathname?.startsWith("/athletes")
                           : item.id === "periodization"
                             ? pathname?.startsWith("/loads")
-                            : item.id === "command-center" &&
-                              !pathname?.startsWith("/factory-floor") &&
-                              !pathname?.startsWith("/athletes") &&
-                              !pathname?.startsWith("/loads");
+                            : item.id === "schedule"
+                              ? pathname?.startsWith("/agenda")
+                              : item.id === "command-center" &&
+                                !pathname?.startsWith("/factory-floor") &&
+                                !pathname?.startsWith("/athletes") &&
+                                !pathname?.startsWith("/loads") &&
+                                !pathname?.startsWith("/agenda");
 
                     const dynamicBadge =
                       item.id === "students"

@@ -42,7 +42,7 @@ export const LPS_NAV_ITEMS: NavItem[] = [
     id: "schedule",
     label: "Agenda Presencial",
     shortLabel: "Agenda",
-    href: "/factory-floor",
+    href: "/agenda",
     icon: CalendarClock,
   },
   {

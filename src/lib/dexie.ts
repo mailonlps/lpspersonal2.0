@@ -1,9 +1,11 @@
 import Dexie, { type EntityTable } from "dexie";
 import { createClient } from "@/lib/supabase/client";
 import type {
+  AppointmentRecord,
   AthleteRecord,
   ExerciseLogRecord,
   ExercisePrescription,
+  TrainingCheckinRecord,
   WorkoutRecord,
 } from "@/types/lps";
 
@@ -26,6 +28,14 @@ export interface OfflineExerciseLogRecord extends ExerciseLogRecord {
   updatedAt: number;
 }
 
+export interface OfflineAppointmentRecord extends AppointmentRecord {
+  updatedAt: number;
+}
+
+export interface OfflineTrainingCheckinRecord extends TrainingCheckinRecord {
+  updatedAt: number;
+}
+
 export type OfflineMutationType =
   | "toggle_complete"
   | "adjust_load"
@@ -37,7 +47,11 @@ export type OfflineMutationType =
   | "athlete_restore"
   | "athlete_delete"
   | "exercise_log_upsert"
-  | "exercise_log_delete";
+  | "exercise_log_delete"
+  | "appointment_upsert"
+  | "appointment_delete"
+  | "checkin_upsert"
+  | "checkin_delete";
 
 export interface WorkoutPrescriptionSyncPayload {
   workoutId?: string;
@@ -60,12 +74,16 @@ export interface OfflineSyncMutation {
   athleteId?: string;
   exerciseId?: string;
   exerciseLogId?: string;
+  appointmentId?: string;
+  checkinId?: string;
   mutationType: OfflineMutationType;
   exerciseSnapshot?: ExercisePrescription;
   workoutSnapshot?: WorkoutRecord;
   workoutPrescriptionPayload?: WorkoutPrescriptionSyncPayload;
   athleteSnapshot?: AthleteRecord;
   exerciseLogSnapshot?: ExerciseLogRecord;
+  appointmentSnapshot?: AppointmentRecord;
+  checkinSnapshot?: TrainingCheckinRecord;
   createdAt: number;
 }
 
@@ -93,6 +111,8 @@ class LpsPersonalOfflineDatabase extends Dexie {
   workouts!: EntityTable<OfflineWorkoutRecord, "id">;
   exercises!: EntityTable<OfflineExerciseRecord, "id">;
   exerciseLogs!: EntityTable<OfflineExerciseLogRecord, "id">;
+  appointments!: EntityTable<OfflineAppointmentRecord, "id">;
+  trainingCheckins!: EntityTable<OfflineTrainingCheckinRecord, "id">;
   syncQueue!: EntityTable<OfflineSyncMutation, "id">;
   meta!: EntityTable<OfflineKeyValue, "key">;
   mediaCache!: EntityTable<OfflineMediaCacheRecord, "exerciseId">;
@@ -130,6 +150,21 @@ class LpsPersonalOfflineDatabase extends Dexie {
         "id, athlete_id, [athlete_id+exercise_name+performed_date], exercise_name, performed_date, updatedAt",
       syncQueue:
         "id, athleteId, workoutId, exerciseId, exerciseLogId, createdAt",
+      meta: "key",
+      mediaCache: "exerciseId, updatedAt",
+    });
+    this.version(5).stores({
+      athletes: "id, trainer_id, status, updatedAt",
+      workouts: "id, athlete_id, trainer_id, status, updatedAt",
+      exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
+      exerciseLogs:
+        "id, athlete_id, [athlete_id+exercise_name+performed_date], exercise_name, performed_date, updatedAt",
+      appointments:
+        "id, athlete_id, appointment_date, status, recurrence_group_id, updatedAt",
+      trainingCheckins:
+        "id, athlete_id, appointment_id, checkin_date, [athlete_id+checkin_date], updatedAt",
+      syncQueue:
+        "id, athleteId, workoutId, exerciseId, exerciseLogId, appointmentId, checkinId, createdAt",
       meta: "key",
       mediaCache: "exerciseId, updatedAt",
     });
@@ -587,6 +622,114 @@ export async function enqueueOfflineWorkoutPrescriptionMutation(params: {
       "[LPS Dexie] Erro ao enfileirar prescrição de treino offline:",
       err
     );
+  }
+}
+
+export async function getOfflineAppointments(): Promise<AppointmentRecord[]> {
+  if (!isBrowser()) return [];
+  try {
+    const list = await lpsOfflineDb.appointments.toArray();
+    return list.sort((a, b) => {
+      const dateCmp = a.appointment_date.localeCompare(b.appointment_date);
+      if (dateCmp !== 0) return dateCmp;
+      return a.start_time.localeCompare(b.start_time);
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao ler appointments do IndexedDB:", err);
+    return [];
+  }
+}
+
+export async function enqueueOfflineAppointmentMutation(params: {
+  appointment: AppointmentRecord;
+  mutationType: "appointment_upsert" | "appointment_delete";
+  orderOffsetMs?: number;
+}): Promise<void> {
+  if (!isBrowser()) return;
+  const { appointment, mutationType, orderOffsetMs = 0 } = params;
+  const now = Date.now() + orderOffsetMs;
+
+  try {
+    if (mutationType === "appointment_delete") {
+      await lpsOfflineDb.appointments.delete(appointment.id);
+    } else {
+      await lpsOfflineDb.appointments.put({
+        ...appointment,
+        updatedAt: now,
+      });
+    }
+
+    const queueId = `sync-appointment-${appointment.id}`;
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      athleteId: appointment.athlete_id ?? undefined,
+      appointmentId: appointment.id,
+      mutationType,
+      appointmentSnapshot: appointment,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao enfileirar agendamento offline:", err);
+  }
+}
+
+export async function getOfflineTrainingCheckins(
+  athleteId?: string
+): Promise<TrainingCheckinRecord[]> {
+  if (!isBrowser()) return [];
+  try {
+    const list = athleteId
+      ? await lpsOfflineDb.trainingCheckins
+          .where("athlete_id")
+          .equals(athleteId)
+          .toArray()
+      : await lpsOfflineDb.trainingCheckins.toArray();
+
+    return list.sort((a, b) => {
+      const dateCmp = b.checkin_date.localeCompare(a.checkin_date);
+      if (dateCmp !== 0) return dateCmp;
+      return (b.updated_at || "").localeCompare(a.updated_at || "");
+    });
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao ler trainingCheckins do IndexedDB:",
+      err
+    );
+    return [];
+  }
+}
+
+export async function enqueueOfflineCheckinMutation(params: {
+  checkin: TrainingCheckinRecord;
+  mutationType: "checkin_upsert" | "checkin_delete";
+  orderOffsetMs?: number;
+}): Promise<void> {
+  if (!isBrowser()) return;
+  const { checkin, mutationType, orderOffsetMs = 0 } = params;
+  const now = Date.now() + orderOffsetMs;
+
+  try {
+    if (mutationType === "checkin_delete") {
+      await lpsOfflineDb.trainingCheckins.delete(checkin.id);
+    } else {
+      await lpsOfflineDb.trainingCheckins.put({
+        ...checkin,
+        updatedAt: now,
+      });
+    }
+
+    const queueId = `sync-checkin-${checkin.id}`;
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      athleteId: checkin.athlete_id,
+      appointmentId: checkin.appointment_id ?? undefined,
+      checkinId: checkin.id,
+      mutationType,
+      checkinSnapshot: checkin,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error("[LPS Dexie] Erro ao enfileirar check-in offline:", err);
   }
 }
 
@@ -1256,6 +1399,267 @@ async function flushSingleWorkoutPrescriptionMutation(
   }
 }
 
+function base64DataUrlToBlob(dataUrl: string): {
+  blob: Blob;
+  mimeType: string;
+  ext: string;
+} | null {
+  try {
+    const [header, base64Data] = dataUrl.split(",");
+    if (!header || !base64Data || !header.includes(";base64")) return null;
+    const mimeMatch = header.match(/data:([^;,]+)/);
+    const mimeType = mimeMatch?.[1] || "image/jpeg";
+    const binary = atob(base64Data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const ext = mimeType.includes("png")
+      ? "png"
+      : mimeType.includes("webp")
+        ? "webp"
+        : "jpg";
+    return {
+      blob: new Blob([bytes], { type: mimeType }),
+      mimeType,
+      ext,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function flushSingleAppointmentMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const snap = item.appointmentSnapshot;
+  const appointmentId = item.appointmentId || snap?.id;
+  if (!appointmentId) return;
+
+  if (item.mutationType === "appointment_delete") {
+    const { error } = await withSyncTimeout(
+      supabase.from("appointments").delete().eq("id", appointmentId),
+      10000,
+      `DELETE public.appointments (${appointmentId})`
+    );
+    if (error) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no DELETE public.appointments (${appointmentId}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+    return;
+  }
+
+  if (item.mutationType === "appointment_upsert") {
+    if (!snap) return;
+
+    const safeAthleteId =
+      !snap.is_block && snap.athlete_id && SYNC_UUID_REGEX.test(snap.athlete_id)
+        ? snap.athlete_id
+        : null;
+
+    if (!snap.is_block && !safeAthleteId) {
+      const err = new Error(
+        `athlete_id "${snap.athlete_id ?? ""}" inválido para agendamento em public.appointments.`
+      );
+      console.error("[LPS Sync Push Error]", err);
+      throw err;
+    }
+
+    const safeRecurrenceGroupId =
+      snap.recurrence_group_id && SYNC_UUID_REGEX.test(snap.recurrence_group_id)
+        ? snap.recurrence_group_id
+        : null;
+
+    const payload: Record<string, unknown> = {
+      id: snap.id,
+      athlete_id: safeAthleteId,
+      title: snap.title ?? null,
+      is_block: Boolean(snap.is_block),
+      appointment_date: snap.appointment_date.slice(0, 10),
+      start_time: snap.start_time,
+      end_time: snap.end_time,
+      modality: snap.modality === "online" ? "online" : "presencial",
+      status: snap.status || "scheduled",
+      recurrence_group_id: safeRecurrenceGroupId,
+      recurrence_days: Array.isArray(snap.recurrence_days)
+        ? snap.recurrence_days
+        : null,
+      notes: snap.notes ?? null,
+      updated_at: snap.updated_at || new Date().toISOString(),
+    };
+
+    const { error } = await withSyncTimeout(
+      supabase.from("appointments").upsert(payload, { onConflict: "id" }),
+      10000,
+      `UPSERT public.appointments (${snap.appointment_date} ${snap.start_time})`
+    );
+
+    if (error) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.appointments (${snap.id}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+  }
+}
+
+async function flushSingleCheckinMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const snap = item.checkinSnapshot;
+  const checkinId = item.checkinId || snap?.id;
+  if (!checkinId) return;
+
+  if (item.mutationType === "checkin_delete") {
+    const { error } = await withSyncTimeout(
+      supabase.from("training_checkins").delete().eq("id", checkinId),
+      10000,
+      `DELETE public.training_checkins (${checkinId})`
+    );
+    if (error) {
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no DELETE public.training_checkins (${checkinId}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+    return;
+  }
+
+  if (item.mutationType === "checkin_upsert") {
+    if (!snap) return;
+
+    if (!SYNC_UUID_REGEX.test(snap.athlete_id)) {
+      const err = new Error(
+        `athlete_id "${snap.athlete_id}" não é um UUID válido para public.training_checkins.`
+      );
+      console.error("[LPS Sync Push Error]", err);
+      throw err;
+    }
+
+    let resolvedPhotoUrl = snap.photo_url ?? null;
+
+    // Se a foto foi registada offline como Data URI, envia agora para checkins/ no Supabase Storage
+    if (resolvedPhotoUrl && resolvedPhotoUrl.startsWith("data:image/")) {
+      const converted = base64DataUrlToBlob(resolvedPhotoUrl);
+      if (converted) {
+        const storagePath = `checkins/sync/${snap.id}/photo-${Date.now()}.${converted.ext}`;
+        const { error: uploadErr } = await supabase.storage
+          .from("exercise-media")
+          .upload(storagePath, converted.blob, {
+            upsert: true,
+            contentType: converted.mimeType,
+            cacheControl: "31536000",
+          });
+
+        if (!uploadErr) {
+          const { data: pubData } = supabase.storage
+            .from("exercise-media")
+            .getPublicUrl(storagePath);
+          if (pubData?.publicUrl) {
+            resolvedPhotoUrl = pubData.publicUrl;
+            await lpsOfflineDb.mediaCache
+              .put({
+                exerciseId: `checkin-${snap.id}`,
+                remoteUrl: resolvedPhotoUrl,
+                blobDataUrl: snap.photo_url as string,
+                mimeType: converted.mimeType,
+                updatedAt: Date.now(),
+              })
+              .catch(() => {});
+            await lpsOfflineDb.trainingCheckins
+              .update(snap.id, { photo_url: resolvedPhotoUrl })
+              .catch(() => {});
+          }
+        }
+      }
+    }
+
+    const safeAppointmentId =
+      snap.appointment_id && SYNC_UUID_REGEX.test(snap.appointment_id)
+        ? snap.appointment_id
+        : null;
+    const safeWorkoutId =
+      snap.workout_id && SYNC_UUID_REGEX.test(snap.workout_id)
+        ? snap.workout_id
+        : null;
+
+    const payload: Record<string, unknown> = {
+      id: snap.id,
+      athlete_id: snap.athlete_id,
+      appointment_id: safeAppointmentId,
+      workout_id: safeWorkoutId,
+      checkin_date: snap.checkin_date.slice(0, 10),
+      session_type: snap.session_type === "solo" ? "solo" : "with_trainer",
+      photo_url: resolvedPhotoUrl,
+      notes: snap.notes ?? null,
+      updated_at: snap.updated_at || new Date().toISOString(),
+    };
+
+    const { error } = await withSyncTimeout(
+      supabase.from("training_checkins").upsert(payload, { onConflict: "id" }),
+      10000,
+      `UPSERT public.training_checkins (${snap.checkin_date})`
+    );
+
+    if (error) {
+      // Se o appointment_id referenciado foi excluído remotamente (violação FK 23503), regrava sem appointment_id (set null)
+      if (error.code === "23503" && safeAppointmentId) {
+        const retryPayload = { ...payload, appointment_id: null };
+        const { error: retryErr } = await withSyncTimeout(
+          supabase
+            .from("training_checkins")
+            .upsert(retryPayload, { onConflict: "id" }),
+          10000,
+          `UPSERT (sem appointment_id) public.training_checkins`
+        );
+        if (!retryErr) {
+          return;
+        }
+        console.error(
+          "[LPS Sync Push Error] Falha no retry de public.training_checkins:",
+          retryErr
+        );
+        throw retryErr;
+      }
+
+      console.error(
+        `[LPS Sync Push Error] Falha completa do Supabase no UPSERT public.training_checkins (${snap.id}):`,
+        {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        }
+      );
+      throw error;
+    }
+  }
+}
+
 async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
   if (!isBrowser()) {
     return { flushedCount: 0, remainingCount: 0, error: null };
@@ -1338,6 +1742,20 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
 
         if (item.mutationType === "workout_upsert") {
           await flushSingleWorkoutPrescriptionMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
+        if (item.mutationType.startsWith("appointment_")) {
+          await flushSingleAppointmentMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
+        if (item.mutationType.startsWith("checkin_")) {
+          await flushSingleCheckinMutation(supabase, item);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;

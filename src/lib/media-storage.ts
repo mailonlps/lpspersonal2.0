@@ -1,5 +1,10 @@
-import { cacheExerciseMediaBlobLocally } from "@/lib/dexie";
+import {
+  cacheExerciseMediaBlobLocally,
+  getCachedExerciseMediaOffline,
+  lpsOfflineDb,
+} from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
+import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
 
 const EXERCISE_MEDIA_BUCKET = "exercise-media";
 
@@ -261,4 +266,122 @@ export async function processAndUploadExerciseImage(params: {
     offlineDataUrl: blobDataUrl,
     uploadedToStorageBucket,
   };
+}
+
+/**
+ * Pipeline Offline-First para fotos de Check-in (Agenda & Frequência):
+ * - Normaliza e comprime a imagem no navegador via <canvas>.
+ * - Guarda imediatamente o Data URI no mediaCache do Dexie (`checkin-${checkinId}`).
+ * - Quando online, envia para o bucket `exercise-media` na pasta `checkins/`.
+ */
+export async function processAndUploadCheckinPhoto(params: {
+  checkinId: string;
+  source: File | Blob | string;
+}): Promise<{
+  photoUrl: string;
+  offlineDataUrl: string;
+  uploadedToStorageBucket: boolean;
+}> {
+  const { checkinId, source } = params;
+  const { blob, blobDataUrl, mimeType, extension } =
+    await normalizeImageToBlobAndDataUrl(source);
+
+  let photoUrl = blobDataUrl;
+  let uploadedToStorageBucket = false;
+  const cacheKey = `checkin-${checkinId}`;
+
+  // 1. Guarda imediatamente no mediaCache local para exibição instantânea sem rede
+  try {
+    await lpsOfflineDb.mediaCache.put({
+      exerciseId: cacheKey,
+      remoteUrl: photoUrl,
+      blobDataUrl,
+      mimeType,
+      updatedAt: Date.now(),
+    });
+  } catch (cacheErr) {
+    console.error(
+      "[LPS Media Storage] Erro ao guardar foto de check-in no mediaCache:",
+      cacheErr
+    );
+  }
+
+  // 2. Se online, faz upload na pasta checkins/ do Supabase Storage
+  const isOnline =
+    typeof navigator !== "undefined" ? navigator.onLine : true;
+  const supabase = createClient();
+
+  if (isOnline && supabase) {
+    try {
+      const ownerPrefix = readCachedTrainerProfile()?.id || "trainer";
+      const filePath = `checkins/${ownerPrefix}/${checkinId}/photo-${Date.now()}.${extension}`;
+
+      let { error: uploadErr } = await supabase.storage
+        .from(EXERCISE_MEDIA_BUCKET)
+        .upload(filePath, blob, {
+          upsert: true,
+          contentType: mimeType,
+          cacheControl: "31536000",
+        });
+
+      if (uploadErr) {
+        await supabase.storage
+          .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
+          .catch(() => null);
+
+        const retryRes = await supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .upload(filePath, blob, {
+            upsert: true,
+            contentType: mimeType,
+            cacheControl: "31536000",
+          });
+        uploadErr = retryRes.error;
+      }
+
+      if (!uploadErr) {
+        const { data: publicUrlData } = supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .getPublicUrl(filePath);
+
+        if (publicUrlData?.publicUrl) {
+          photoUrl = publicUrlData.publicUrl;
+          uploadedToStorageBucket = true;
+
+          await lpsOfflineDb.mediaCache
+            .put({
+              exerciseId: cacheKey,
+              remoteUrl: photoUrl,
+              blobDataUrl,
+              mimeType,
+              updatedAt: Date.now(),
+            })
+            .catch(() => {});
+        }
+      } else {
+        console.warn(
+          "[LPS Media Storage] Falha ao enviar foto para checkins/ no Storage; mantendo Data URI seguro:",
+          uploadErr.message
+        );
+      }
+    } catch (err) {
+      console.error(
+        "[LPS Media Storage] Exceção no upload de foto de check-in:",
+        err
+      );
+    }
+  }
+
+  return {
+    photoUrl,
+    offlineDataUrl: blobDataUrl,
+    uploadedToStorageBucket,
+  };
+}
+
+export async function getCachedCheckinPhotoOffline(
+  checkinId: string
+): Promise<string | null> {
+  if (!checkinId) return null;
+  return getCachedExerciseMediaOffline(`checkin-${checkinId}`);
 }

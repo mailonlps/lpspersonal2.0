@@ -85,6 +85,46 @@ export interface ExerciseLogRecord {
   updated_at: string;
 }
 
+export type AppointmentModality = "presencial" | "online";
+
+export type AppointmentStatus =
+  | "scheduled"
+  | "completed"
+  | "missed"
+  | "rescheduled";
+
+export interface AppointmentRecord {
+  id: string;
+  athlete_id?: string | null;
+  title?: string | null;
+  is_block: boolean;
+  appointment_date: string;
+  start_time: string;
+  end_time: string;
+  modality: AppointmentModality;
+  status: AppointmentStatus;
+  recurrence_group_id?: string | null;
+  recurrence_days?: number[] | null;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type CheckinSessionType = "with_trainer" | "solo";
+
+export interface TrainingCheckinRecord {
+  id: string;
+  athlete_id: string;
+  appointment_id?: string | null;
+  workout_id?: string | null;
+  checkin_date: string;
+  session_type: CheckinSessionType;
+  photo_url?: string | null;
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface YouTubeSearchVideoItem {
   videoId: string;
   title: string;
