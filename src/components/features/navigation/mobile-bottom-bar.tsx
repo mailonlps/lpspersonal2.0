@@ -18,7 +18,9 @@ export function MobileBottomBar() {
         ? "periodization"
         : pathname?.startsWith("/agenda")
           ? "schedule"
-          : "command-center";
+          : pathname?.startsWith("/settings")
+            ? "settings"
+            : "command-center";
 
   function handleNavigate(href: string) {
     router.push(href);

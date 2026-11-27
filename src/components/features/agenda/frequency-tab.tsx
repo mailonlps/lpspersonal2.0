@@ -35,6 +35,12 @@ import {
   formatIsoDatePtBr,
   getLocalIsoDate,
 } from "@/lib/supabase/exercise-logs";
+import {
+  formatWhatsAppTemplate,
+  OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+  readOperationalDefaultsSync,
+  type OperationalDefaults,
+} from "@/lib/supabase/trainer-profile";
 import type {
   AthleteRecord,
   ExerciseLogRecord,
@@ -153,6 +159,25 @@ export function FrequencyTab({
     useState<string>("");
   const [viewYear, setViewYear] = useState<number>(initialNow.getFullYear());
   const [viewMonth, setViewMonth] = useState<number>(initialNow.getMonth());
+  const [operationalDefaults, setOperationalDefaults] =
+    useState<OperationalDefaults>(() => readOperationalDefaultsSync());
+
+  useEffect(() => {
+    setOperationalDefaults(readOperationalDefaultsSync());
+    function handleDefaultsUpdated() {
+      setOperationalDefaults(readOperationalDefaultsSync());
+    }
+    window.addEventListener(
+      OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+      handleDefaultsUpdated
+    );
+    return () => {
+      window.removeEventListener(
+        OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+        handleDefaultsUpdated
+      );
+    };
+  }, []);
 
   // Drawer de Dia (Modo Todos os Alunos) e Detalhe da Sessão
   const [selectedDayDrawerIso, setSelectedDayDrawerIso] = useState<
@@ -287,7 +312,9 @@ export function FrequencyTab({
     };
   }, [selectedAthleteFilter, scopedCheckins, monthPrefix, todayIso]);
 
-  // Radar de Alunos "Sumidos": ativos há > 5 dias sem registo em trainingCheckins OU exerciseLogs
+  // Radar de Alunos "Sumidos": ativos há > inactiveAlertDays dias sem registo em trainingCheckins OU exerciseLogs
+  const alertDaysThreshold = operationalDefaults.inactiveAlertDays || 5;
+
   const missingAthletesRadar = useMemo(() => {
     const latestActivityByAthlete = new Map<string, string>();
 
@@ -318,7 +345,7 @@ export function FrequencyTab({
 
       if (lastDate) {
         const diff = diffDaysBetweenIsoDates(lastDate, todayIso);
-        if (diff > 5) {
+        if (diff > alertDaysThreshold) {
           alerts.push({
             athlete,
             lastActivityDate: lastDate,
@@ -326,10 +353,10 @@ export function FrequencyTab({
           });
         }
       } else {
-        // Sem registos ainda: verifica se foi cadastrado há mais de 5 dias
+        // Sem registos ainda: verifica se foi cadastrado há mais de alertDaysThreshold dias
         const createdIso = (athlete.created_at || todayIso).slice(0, 10);
         const daysSinceCreated = diffDaysBetweenIsoDates(createdIso, todayIso);
-        if (daysSinceCreated > 5) {
+        if (daysSinceCreated > alertDaysThreshold) {
           alerts.push({
             athlete,
             lastActivityDate: null,
@@ -340,7 +367,7 @@ export function FrequencyTab({
     }
 
     return alerts.sort((a, b) => b.daysInactive - a.daysInactive);
-  }, [activeAthletes, checkins, exerciseLogs, todayIso]);
+  }, [activeAthletes, checkins, exerciseLogs, todayIso, alertDaysThreshold]);
 
   function resolveCheckinPhotoSrc(
     chk: TrainingCheckinRecord
@@ -394,7 +421,12 @@ export function FrequencyTab({
     }
 
     const firstName = getFirstName(athlete.name);
-    const msg = `Fala ${firstName}, tudo certo por aí? Vi aqui que estamos há ${daysInactive} dias sem registar treino. Bora alinhar nossa próxima sessão desta semana?`;
+    const msg =
+      formatWhatsAppTemplate(operationalDefaults.whatsappReengageTemplate, {
+        nome: firstName,
+        dias: daysInactive,
+      }) ||
+      `Fala ${firstName}, tudo certo? Vi que faz uns dias sem treino por aqui, bora retomar?`;
     const url = buildWhatsAppMessageUrl(athlete.telefone, msg);
     if (!url) {
       onToast("Telefone inválido no perfil do aluno.", undefined, "danger");
@@ -790,8 +822,9 @@ export function FrequencyTab({
                 Radar de Alunos &quot;Sumidos&quot; ({missingAthletesRadar.length})
               </h3>
               <p className="text-xs text-zinc-400">
-                Alunos ativos há mais de 5 dias sem registos em Check-ins ou
-                Cargas
+                Alunos ativos há mais de {alertDaysThreshold}{" "}
+                {alertDaysThreshold === 1 ? "dia" : "dias"} sem registos em
+                Check-ins ou Cargas
               </p>
             </div>
           </div>
@@ -801,8 +834,9 @@ export function FrequencyTab({
           <div className="flex items-center gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-4 py-3.5 text-xs text-zinc-400">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>
-              Excelente retenção: todos os alunos ativos treinaram nos últimos 5
-              dias.
+              Excelente retenção: todos os alunos ativos treinaram nos últimos{" "}
+              {alertDaysThreshold}{" "}
+              {alertDaysThreshold === 1 ? "dia" : "dias"}.
             </span>
           </div>
         ) : (

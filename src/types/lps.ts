@@ -125,6 +125,26 @@ export interface TrainingCheckinRecord {
   updated_at: string;
 }
 
+export interface TrainerProfileRecord {
+  user_id: string;
+  full_name?: string | null;
+  brand_name: string;
+  avatar_url?: string | null;
+  cref?: string | null;
+  bio?: string | null;
+  whatsapp?: string | null;
+  instagram?: string | null;
+  default_rest_seconds: number;
+  load_step_kg: number;
+  default_session_minutes: number;
+  default_hourly_rate?: number | null;
+  inactive_alert_days: number;
+  whatsapp_confirm_template: string;
+  whatsapp_reengage_template: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface YouTubeSearchVideoItem {
   videoId: string;
   title: string;

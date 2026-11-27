@@ -1,5 +1,5 @@
 /* AUTO-GENERATED SERVICE WORKER — LPS PERSONAL OFFLINE-FIRST PWA */
-const CACHE_VERSION = "mo0MNbvAv9tUhmW6rEJ4Y";
+const CACHE_VERSION = "KzHnIZuAmb9euBaNcsmkJ";
 const SHELL_CACHE = `lps-shell-${CACHE_VERSION}`;
 const STATIC_CACHE = `lps-static-${CACHE_VERSION}`;
 const RSC_CACHE = `lps-rsc-${CACHE_VERSION}`;
@@ -11,6 +11,7 @@ const APP_SHELL_ROUTES = [
   "/factory-floor",
   "/loads",
   "/agenda",
+  "/settings",
   "/auth",
   "/manifest.webmanifest",
   "/icons/icon-192.svg",
@@ -18,47 +19,50 @@ const APP_SHELL_ROUTES = [
 ];
 const PRECACHE_STATIC_ASSETS = [
   "/_next/static/chunks/117-e8b5821ac153ec0e.js",
-  "/_next/static/chunks/125-08b9f0492cac2a0d.js",
   "/_next/static/chunks/134-0a14d2f8b2e38f1c.js",
   "/_next/static/chunks/186-8e4f07a36ba01fd3.js",
-  "/_next/static/chunks/214-d228e3d907d895e4.js",
+  "/_next/static/chunks/28-4401f57a2dec7d62.js",
   "/_next/static/chunks/350-68988810e6f29edc.js",
   "/_next/static/chunks/444-480f8a2304e33b43.js",
   "/_next/static/chunks/44530001-f9675aa827440b71.js",
+  "/_next/static/chunks/529-80ec0c6b4a235310.js",
   "/_next/static/chunks/552-5170fc3a98ca3d80.js",
-  "/_next/static/chunks/562-c3c95f797eaaa719.js",
+  "/_next/static/chunks/562-85370db85a6945ab.js",
+  "/_next/static/chunks/566-4830da072c0d9144.js",
   "/_next/static/chunks/595-083786e712a9306c.js",
   "/_next/static/chunks/6-bd711657b0cb19ff.js",
+  "/_next/static/chunks/608-326fb901fb63060e.js",
   "/_next/static/chunks/754-30b5318bc6d3de54.js",
-  "/_next/static/chunks/900-4c860de9af4c3ced.js",
-  "/_next/static/chunks/app/agenda/page-43b5c87d24dcbb92.js",
-  "/_next/static/chunks/app/athletes/page-3af5342bdb707b78.js",
-  "/_next/static/chunks/app/auth/page-be29df1b0ab313dc.js",
-  "/_next/static/chunks/app/factory-floor/page-43876987eeea4fab.js",
-  "/_next/static/chunks/app/layout-756ce88694b2bd7f.js",
+  "/_next/static/chunks/900-4296a861f8a0aad3.js",
+  "/_next/static/chunks/app/agenda/page-31ba3647c6420b49.js",
+  "/_next/static/chunks/app/athletes/page-3f19cbfcc6c85037.js",
+  "/_next/static/chunks/app/auth/page-82209b4f14cf19f6.js",
+  "/_next/static/chunks/app/factory-floor/page-210f35573db60a3f.js",
+  "/_next/static/chunks/app/layout-bc8444cd7962dd16.js",
   "/_next/static/chunks/app/loading-e47777fc7331dc77.js",
-  "/_next/static/chunks/app/loads/page-63ec69d9659893bb.js",
-  "/_next/static/chunks/app/page-9f257060ee9cd232.js",
+  "/_next/static/chunks/app/loads/page-35061cf025865997.js",
+  "/_next/static/chunks/app/page-ec9681b8dbc584c8.js",
+  "/_next/static/chunks/app/settings/page-3b26f0a55053e4fd.js",
   "/_next/static/chunks/app/_not-found/page-16891237c985a52d.js",
   "/_next/static/chunks/f75dc1a8-5014dbb29c61b596.js",
   "/_next/static/chunks/fd9d1056-17ce1eb79d6b0ab3.js",
   "/_next/static/chunks/framework-00a8ba1a63cfdc9e.js",
-  "/_next/static/chunks/main-8b97d4a2aa62d5cc.js",
+  "/_next/static/chunks/main-525e00d5de5497af.js",
   "/_next/static/chunks/main-app-89e5c6adc2365a99.js",
   "/_next/static/chunks/pages/_app-15e2daefa259f0b5.js",
   "/_next/static/chunks/pages/_error-28b803cb2479b966.js",
   "/_next/static/chunks/polyfills-42372ed130431b0a.js",
   "/_next/static/chunks/webpack-cebdacc7cc4aa95c.js",
-  "/_next/static/css/ca4d2d74cdac727d.css",
+  "/_next/static/css/29c1ce2d20ee697f.css",
+  "/_next/static/KzHnIZuAmb9euBaNcsmkJ/_buildManifest.js",
+  "/_next/static/KzHnIZuAmb9euBaNcsmkJ/_ssgManifest.js",
   "/_next/static/media/19cfc7226ec3afaa-s.woff2",
   "/_next/static/media/21350d82a1f187e9-s.woff2",
   "/_next/static/media/8e9860b6e62d6359-s.woff2",
   "/_next/static/media/ba9851c3c22cd980-s.woff2",
   "/_next/static/media/c5fe6dc8356a8c31-s.woff2",
   "/_next/static/media/df0a9ae256c0569c-s.woff2",
-  "/_next/static/media/e4af272ccee01ff0-s.p.woff2",
-  "/_next/static/mo0MNbvAv9tUhmW6rEJ4Y/_buildManifest.js",
-  "/_next/static/mo0MNbvAv9tUhmW6rEJ4Y/_ssgManifest.js"
+  "/_next/static/media/e4af272ccee01ff0-s.p.woff2"
 ];
 
 function normalizePathname(pathname) {

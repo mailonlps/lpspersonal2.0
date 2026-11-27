@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -42,6 +42,12 @@ import {
   formatShortIsoDatePtBr,
   getLocalIsoDate,
 } from "@/lib/supabase/exercise-logs";
+import {
+  formatWhatsAppTemplate,
+  OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+  readOperationalDefaultsSync,
+  type OperationalDefaults,
+} from "@/lib/supabase/trainer-profile";
 import type {
   AppointmentRecord,
   AppointmentStatus,
@@ -122,6 +128,25 @@ export function ScheduleTab({
     null
   );
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [operationalDefaults, setOperationalDefaults] =
+    useState<OperationalDefaults>(() => readOperationalDefaultsSync());
+
+  useEffect(() => {
+    setOperationalDefaults(readOperationalDefaultsSync());
+    function handleDefaultsUpdated() {
+      setOperationalDefaults(readOperationalDefaultsSync());
+    }
+    window.addEventListener(
+      OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+      handleDefaultsUpdated
+    );
+    return () => {
+      window.removeEventListener(
+        OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+        handleDefaultsUpdated
+      );
+    };
+  }, []);
 
   const athleteMap = useMemo(() => {
     const map = new Map<string, AthleteRecord>();
@@ -256,9 +281,22 @@ export function ScheduleTab({
 
     const firstName = getFirstName(athlete.name);
     const isToday = apt.appointment_date === todayIso;
-    const message = isToday
-      ? `Fala ${firstName}, confirmado nosso treino hoje às ${apt.start_time}?`
-      : `Fala ${firstName}, confirmado nosso treino dia ${formatShortIsoDatePtBr(apt.appointment_date)} às ${apt.start_time}?`;
+    const shortDate = formatShortIsoDatePtBr(apt.appointment_date);
+    const rawTemplate = operationalDefaults.whatsappConfirmTemplate;
+    const effectiveTemplate =
+      !isToday && rawTemplate.includes("hoje às {hora}")
+        ? rawTemplate.replace("hoje às {hora}", `dia ${shortDate} às {hora}`)
+        : rawTemplate;
+
+    const message =
+      formatWhatsAppTemplate(effectiveTemplate, {
+        nome: firstName,
+        hora: apt.start_time,
+        data: shortDate,
+      }) ||
+      (isToday
+        ? `Fala ${firstName}, confirmado nosso treino hoje às ${apt.start_time}?`
+        : `Fala ${firstName}, confirmado nosso treino dia ${shortDate} às ${apt.start_time}?`);
 
     const url = buildWhatsAppMessageUrl(athlete.telefone, message);
     if (!url) {

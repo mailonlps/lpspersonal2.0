@@ -27,6 +27,7 @@ import {
   saveSelectedAthleteId,
 } from "@/lib/supabase/athletes";
 import { resolveOfflineSafeTrainerSession } from "@/lib/supabase/offline-auth";
+import { fetchTrainerProfileFromSupabase } from "@/lib/supabase/trainer-profile";
 import {
   flushOfflineQueueToSupabase,
   getOfflineAthletes,
@@ -172,9 +173,12 @@ export function AppShell({ children, initialAthletes = [] }: AppShellProps) {
     }
   }, [initialAthletes]);
 
-  // Hydrate active athletes from Dexie first, then Supabase in background
+  // Hydrate active athletes and trainer profile from Dexie first, then Supabase in background
   useEffect(() => {
     void refreshAthletes();
+    if (!isFullScreenRoute && typeof navigator !== "undefined" && navigator.onLine) {
+      void fetchTrainerProfileFromSupabase();
+    }
 
     function handleAthleteSelected(event: Event) {
       const customEvent = event as CustomEvent<{

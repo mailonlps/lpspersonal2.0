@@ -25,6 +25,7 @@ import {
   updateAppointmentOfflineFirst,
 } from "@/lib/supabase/agenda";
 import { getLocalIsoDate } from "@/lib/supabase/exercise-logs";
+import { readOperationalDefaultsSync } from "@/lib/supabase/trainer-profile";
 import type {
   AppointmentModality,
   AppointmentRecord,
@@ -61,14 +62,22 @@ const BLOCK_PRESETS = [
   "Compromisso Pessoal",
 ];
 
-function computeDefaultEndTime(startHHMM: string): string {
+function computeDefaultEndTime(
+  startHHMM: string,
+  durationMinutes = 60
+): string {
   const [hStr, mStr] = (startHHMM || "08:00").split(":");
   const h = Number(hStr);
   const m = Number(mStr);
   if (!Number.isFinite(h) || !Number.isFinite(m)) return "09:00";
-  const nextH = Math.min(23, h + 1);
-  if (nextH === h) return "23:59";
-  return `${String(nextH).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  const safeDuration =
+    Number.isFinite(durationMinutes) && durationMinutes >= 10
+      ? Math.round(durationMinutes)
+      : 60;
+  const totalMins = Math.min(23 * 60 + 59, h * 60 + m + safeDuration);
+  const endH = Math.floor(totalMins / 60);
+  const endM = totalMins % 60;
+  return `${String(endH).padStart(2, "0")}:${String(endM).padStart(2, "0")}`;
 }
 
 export function AppointmentModal({
@@ -125,12 +134,13 @@ export function AppointmentModal({
     } else {
       const targetDate = initialDate || getLocalIsoDate();
       const targetStart = initialStartTime || "08:00";
+      const defaultMins = readOperationalDefaultsSync().defaultSessionMinutes;
       setIsBlock(initialIsBlock);
       setAthleteId(initialAthleteId || activeAthletes[0]?.id || "");
       setBlockTitle("Turno Fixo");
       setAppointmentDate(targetDate);
       setStartTime(targetStart);
-      setEndTime(computeDefaultEndTime(targetStart));
+      setEndTime(computeDefaultEndTime(targetStart, defaultMins));
       setModality("presencial");
       setUseRecurrence(false);
       setRecurrenceDays([parseIsoToLocalDate(targetDate).getDay()]);
@@ -161,8 +171,9 @@ export function AppointmentModal({
 
   function handleStartTimeChange(nextStart: string) {
     setStartTime(nextStart);
-    if (nextStart && endTime <= nextStart) {
-      setEndTime(computeDefaultEndTime(nextStart));
+    if (nextStart) {
+      const defaultMins = readOperationalDefaultsSync().defaultSessionMinutes;
+      setEndTime(computeDefaultEndTime(nextStart, defaultMins));
     }
   }
 

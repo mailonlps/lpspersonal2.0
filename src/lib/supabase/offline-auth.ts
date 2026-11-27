@@ -2,12 +2,16 @@ import type { User } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
 
 const CACHED_TRAINER_STORAGE_KEY = "lps_cached_trainer_profile";
+export const TRAINER_PROFILE_UPDATED_EVENT = "lps:trainer-profile-updated";
 
 export interface CachedTrainerProfile {
   id: string;
   email: string;
   trainerName: string;
   initials: string;
+  brandName?: string;
+  avatarUrl?: string | null;
+  customSynced?: boolean;
   updatedAt: number;
 }
 
@@ -50,6 +54,15 @@ export function readCachedTrainerProfile(): CachedTrainerProfile | null {
       email: String(parsed.email ?? ""),
       trainerName: parsed.trainerName,
       initials: String(parsed.initials ?? "LP"),
+      brandName:
+        typeof parsed.brandName === "string" && parsed.brandName.trim()
+          ? parsed.brandName.trim()
+          : "LPS Personal",
+      avatarUrl:
+        typeof parsed.avatarUrl === "string" && parsed.avatarUrl.trim()
+          ? parsed.avatarUrl
+          : null,
+      customSynced: Boolean(parsed.customSynced),
       updatedAt: Number(parsed.updatedAt ?? Date.now()),
     };
   } catch {
@@ -57,10 +70,78 @@ export function readCachedTrainerProfile(): CachedTrainerProfile | null {
   }
 }
 
+export function notifyTrainerProfileUpdated(
+  profile: CachedTrainerProfile
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(TRAINER_PROFILE_UPDATED_EVENT, {
+        detail: { profile },
+      })
+    );
+  } catch {
+    // Ignore event dispatch restrictions
+  }
+}
+
+export function saveCachedTrainerProfileCustom(params: {
+  id: string;
+  email?: string | null;
+  fullName?: string | null;
+  brandName?: string | null;
+  avatarUrl?: string | null;
+}): CachedTrainerProfile {
+  const existing = readCachedTrainerProfile();
+  const effectiveEmail =
+    (params.email ?? existing?.email ?? "").trim();
+  const formatted = formatTrainerNameFromParts(
+    effectiveEmail,
+    params.fullName ?? existing?.trainerName ?? null
+  );
+  const effectiveBrand =
+    params.brandName && params.brandName.trim().length > 0
+      ? params.brandName.trim()
+      : existing?.brandName || "LPS Personal";
+
+  const profile: CachedTrainerProfile = {
+    id: params.id || existing?.id || "offline-trainer",
+    email: formatted.email,
+    trainerName: formatted.trainerName,
+    initials: formatted.initials,
+    brandName: effectiveBrand,
+    avatarUrl:
+      params.avatarUrl !== undefined
+        ? params.avatarUrl
+        : (existing?.avatarUrl ?? null),
+    customSynced: true,
+    updatedAt: Date.now(),
+  };
+
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(
+        CACHED_TRAINER_STORAGE_KEY,
+        JSON.stringify(profile)
+      );
+    } catch {
+      // Ignore storage quota warnings
+    }
+    notifyTrainerProfileUpdated(profile);
+  }
+
+  return profile;
+}
+
 export function saveCachedTrainerProfileFromUser(
   user: Pick<User, "id" | "email" | "user_metadata">
 ): CachedTrainerProfile {
+  const existing = readCachedTrainerProfile();
+  const sameUserWithCustom =
+    existing && existing.id === user.id && existing.customSynced;
+
   const metaName =
+    (sameUserWithCustom && existing.trainerName) ||
     (typeof user.user_metadata?.full_name === "string" &&
       user.user_metadata.full_name) ||
     (typeof user.user_metadata?.name === "string" && user.user_metadata.name) ||
@@ -74,6 +155,11 @@ export function saveCachedTrainerProfileFromUser(
     email: formatted.email,
     trainerName: formatted.trainerName,
     initials: formatted.initials,
+    brandName: sameUserWithCustom
+      ? existing.brandName || "LPS Personal"
+      : "LPS Personal",
+    avatarUrl: sameUserWithCustom ? (existing.avatarUrl ?? null) : null,
+    customSynced: Boolean(sameUserWithCustom),
     updatedAt: Date.now(),
   };
 
@@ -144,6 +230,8 @@ export async function resolveOfflineSafeTrainerSession(): Promise<{
           email: "",
           trainerName: "Treinador LPS",
           initials: "LP",
+          brandName: "LPS Personal",
+          avatarUrl: null,
           updatedAt: Date.now(),
         },
       };

@@ -5,6 +5,7 @@ import type {
   AthleteRecord,
   ExerciseLogRecord,
   ExercisePrescription,
+  TrainerProfileRecord,
   TrainingCheckinRecord,
   WorkoutRecord,
 } from "@/types/lps";
@@ -36,6 +37,10 @@ export interface OfflineTrainingCheckinRecord extends TrainingCheckinRecord {
   updatedAt: number;
 }
 
+export interface OfflineTrainerProfileRecord extends TrainerProfileRecord {
+  updatedAt: number;
+}
+
 export type OfflineMutationType =
   | "toggle_complete"
   | "adjust_load"
@@ -51,7 +56,8 @@ export type OfflineMutationType =
   | "appointment_upsert"
   | "appointment_delete"
   | "checkin_upsert"
-  | "checkin_delete";
+  | "checkin_delete"
+  | "profile_upsert";
 
 export interface WorkoutPrescriptionSyncPayload {
   workoutId?: string;
@@ -76,6 +82,7 @@ export interface OfflineSyncMutation {
   exerciseLogId?: string;
   appointmentId?: string;
   checkinId?: string;
+  profileId?: string;
   mutationType: OfflineMutationType;
   exerciseSnapshot?: ExercisePrescription;
   workoutSnapshot?: WorkoutRecord;
@@ -84,6 +91,8 @@ export interface OfflineSyncMutation {
   exerciseLogSnapshot?: ExerciseLogRecord;
   appointmentSnapshot?: AppointmentRecord;
   checkinSnapshot?: TrainingCheckinRecord;
+  profileSnapshot?: TrainerProfileRecord;
+  lastError?: string | null;
   createdAt: number;
 }
 
@@ -113,6 +122,7 @@ class LpsPersonalOfflineDatabase extends Dexie {
   exerciseLogs!: EntityTable<OfflineExerciseLogRecord, "id">;
   appointments!: EntityTable<OfflineAppointmentRecord, "id">;
   trainingCheckins!: EntityTable<OfflineTrainingCheckinRecord, "id">;
+  trainerProfiles!: EntityTable<OfflineTrainerProfileRecord, "user_id">;
   syncQueue!: EntityTable<OfflineSyncMutation, "id">;
   meta!: EntityTable<OfflineKeyValue, "key">;
   mediaCache!: EntityTable<OfflineMediaCacheRecord, "exerciseId">;
@@ -165,6 +175,22 @@ class LpsPersonalOfflineDatabase extends Dexie {
         "id, athlete_id, appointment_id, checkin_date, [athlete_id+checkin_date], updatedAt",
       syncQueue:
         "id, athleteId, workoutId, exerciseId, exerciseLogId, appointmentId, checkinId, createdAt",
+      meta: "key",
+      mediaCache: "exerciseId, updatedAt",
+    });
+    this.version(6).stores({
+      athletes: "id, trainer_id, status, updatedAt",
+      workouts: "id, athlete_id, trainer_id, status, updatedAt",
+      exercises: "id, workoutId, athleteId, order, dirty, updatedAt",
+      exerciseLogs:
+        "id, athlete_id, [athlete_id+exercise_name+performed_date], exercise_name, performed_date, updatedAt",
+      appointments:
+        "id, athlete_id, appointment_date, status, recurrence_group_id, updatedAt",
+      trainingCheckins:
+        "id, athlete_id, appointment_id, checkin_date, [athlete_id+checkin_date], updatedAt",
+      trainerProfiles: "user_id, updatedAt",
+      syncQueue:
+        "id, athleteId, workoutId, exerciseId, exerciseLogId, appointmentId, checkinId, profileId, createdAt",
       meta: "key",
       mediaCache: "exerciseId, updatedAt",
     });
@@ -739,6 +765,207 @@ export async function getPendingOfflineMutationsCount(): Promise<number> {
     return await lpsOfflineDb.syncQueue.count();
   } catch {
     return 0;
+  }
+}
+
+export async function getOfflineTrainerProfile(
+  userId?: string
+): Promise<TrainerProfileRecord | null> {
+  if (!isBrowser()) return null;
+  try {
+    if (userId) {
+      const exact = await lpsOfflineDb.trainerProfiles.get(userId);
+      if (exact) return exact;
+    }
+    const all = await lpsOfflineDb.trainerProfiles
+      .orderBy("updatedAt")
+      .reverse()
+      .toArray();
+    return all[0] ?? null;
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao ler trainerProfiles do IndexedDB:",
+      err
+    );
+    return null;
+  }
+}
+
+export async function saveOfflineTrainerProfileSnapshot(
+  profile: TrainerProfileRecord
+): Promise<void> {
+  if (!isBrowser() || !profile.user_id) return;
+  try {
+    await lpsOfflineDb.trainerProfiles.put({
+      ...profile,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao guardar snapshot de trainerProfiles:",
+      err
+    );
+  }
+}
+
+export async function enqueueOfflineProfileMutation(
+  profile: TrainerProfileRecord
+): Promise<void> {
+  if (!isBrowser() || !profile.user_id) return;
+  const now = Date.now();
+  try {
+    await lpsOfflineDb.trainerProfiles.put({
+      ...profile,
+      updatedAt: now,
+    });
+
+    const queueId = `sync-profile-${profile.user_id}`;
+    await lpsOfflineDb.syncQueue.put({
+      id: queueId,
+      profileId: profile.user_id,
+      mutationType: "profile_upsert",
+      profileSnapshot: profile,
+      lastError: null,
+      createdAt: now,
+    });
+  } catch (err) {
+    console.error(
+      "[LPS Dexie] Erro ao enfileirar mutação de perfil do treinador:",
+      err
+    );
+  }
+}
+
+export async function recordLastSyncTimestamp(iso?: string): Promise<void> {
+  if (!isBrowser()) return;
+  const value = iso || new Date().toISOString();
+  try {
+    await lpsOfflineDb.meta.put({
+      key: "lastSyncAtIso",
+      value,
+    });
+  } catch {
+    // Ignore meta storage write errors
+  }
+}
+
+export async function getOfflineSyncDiagnostics(): Promise<{
+  pendingCount: number;
+  errorCount: number;
+  lastErrorMessage: string | null;
+  lastSyncAtIso: string | null;
+  mediaCacheCount: number;
+}> {
+  if (!isBrowser()) {
+    return {
+      pendingCount: 0,
+      errorCount: 0,
+      lastErrorMessage: null,
+      lastSyncAtIso: null,
+      mediaCacheCount: 0,
+    };
+  }
+
+  try {
+    const [queueItems, lastSyncEntry, mediaCacheCount] = await Promise.all([
+      lpsOfflineDb.syncQueue.toArray(),
+      lpsOfflineDb.meta.get("lastSyncAtIso"),
+      lpsOfflineDb.mediaCache.count(),
+    ]);
+
+    const erroredItems = queueItems.filter(
+      (item) => typeof item.lastError === "string" && item.lastError.length > 0
+    );
+
+    return {
+      pendingCount: queueItems.length,
+      errorCount: erroredItems.length,
+      lastErrorMessage:
+        erroredItems.length > 0
+          ? (erroredItems[erroredItems.length - 1].lastError ?? null)
+          : null,
+      lastSyncAtIso: lastSyncEntry?.value ?? null,
+      mediaCacheCount,
+    };
+  } catch {
+    return {
+      pendingCount: 0,
+      errorCount: 0,
+      lastErrorMessage: null,
+      lastSyncAtIso: null,
+      mediaCacheCount: 0,
+    };
+  }
+}
+
+export async function exportLocalBackupData(): Promise<Record<string, unknown>> {
+  if (!isBrowser()) {
+    return { exportedAt: new Date().toISOString(), version: 6 };
+  }
+
+  const [
+    profiles,
+    athletes,
+    workouts,
+    exercises,
+    exerciseLogs,
+    appointments,
+    trainingCheckins,
+  ] = await Promise.all([
+    lpsOfflineDb.trainerProfiles.toArray(),
+    lpsOfflineDb.athletes.toArray(),
+    lpsOfflineDb.workouts.toArray(),
+    lpsOfflineDb.exercises.toArray(),
+    lpsOfflineDb.exerciseLogs.toArray(),
+    lpsOfflineDb.appointments.toArray(),
+    lpsOfflineDb.trainingCheckins.toArray(),
+  ]);
+
+  return {
+    app: "LPS Personal",
+    schemaVersion: 6,
+    exportedAt: new Date().toISOString(),
+    data: {
+      trainerProfiles: profiles,
+      athletes,
+      workouts,
+      exercises,
+      exerciseLogs,
+      appointments,
+      trainingCheckins,
+    },
+  };
+}
+
+export async function clearMediaCacheOnly(): Promise<number> {
+  if (!isBrowser()) return 0;
+  const count = await lpsOfflineDb.mediaCache.count();
+  await lpsOfflineDb.mediaCache.clear();
+  return count;
+}
+
+export async function clearAllLocalDataOnSignOut(): Promise<void> {
+  if (!isBrowser()) return;
+  await Promise.allSettled([
+    lpsOfflineDb.athletes.clear(),
+    lpsOfflineDb.workouts.clear(),
+    lpsOfflineDb.exercises.clear(),
+    lpsOfflineDb.exerciseLogs.clear(),
+    lpsOfflineDb.appointments.clear(),
+    lpsOfflineDb.trainingCheckins.clear(),
+    lpsOfflineDb.trainerProfiles.clear(),
+    lpsOfflineDb.syncQueue.clear(),
+    lpsOfflineDb.meta.clear(),
+    lpsOfflineDb.mediaCache.clear(),
+  ]);
+
+  try {
+    window.localStorage.removeItem("lps_fallback_workouts");
+    window.localStorage.removeItem("lps_athletes_cache_v2");
+    window.localStorage.removeItem("lps_last_athlete");
+    window.localStorage.removeItem("lps_operational_defaults_v1");
+  } catch {
+    // Ignore localStorage cleanup restrictions
   }
 }
 
@@ -1660,6 +1887,133 @@ async function flushSingleCheckinMutation(
   }
 }
 
+async function flushSingleProfileMutation(
+  supabase: ReturnType<typeof createClient>,
+  item: OfflineSyncMutation
+): Promise<void> {
+  if (!supabase) return;
+  const snap = item.profileSnapshot;
+  if (!snap) return;
+
+  const sessionRes = await withSyncTimeout(
+    supabase.auth.getSession(),
+    4000,
+    "Validar auth.uid() para trainer_profiles"
+  ).catch(() => null);
+
+  const authUserId = sessionRes?.data?.session?.user?.id ?? null;
+  const effectiveUserId = authUserId
+    ? authUserId
+    : SYNC_UUID_REGEX.test(snap.user_id)
+      ? snap.user_id
+      : "";
+
+  if (!effectiveUserId || !SYNC_UUID_REGEX.test(effectiveUserId)) {
+    throw new Error(
+      "Sessão autenticada necessária para sincronizar trainer_profiles com RLS estrito."
+    );
+  }
+
+  let resolvedAvatarUrl = snap.avatar_url ?? null;
+
+  // Se o avatar foi guardado offline como Data URI, envia agora para avatars/ no Supabase Storage
+  if (resolvedAvatarUrl && resolvedAvatarUrl.startsWith("data:image/")) {
+    const converted = base64DataUrlToBlob(resolvedAvatarUrl);
+    if (converted) {
+      const storagePath = `avatars/${effectiveUserId}/avatar-${Date.now()}.${converted.ext}`;
+      const { error: uploadErr } = await supabase.storage
+        .from("exercise-media")
+        .upload(storagePath, converted.blob, {
+          upsert: true,
+          contentType: converted.mimeType,
+          cacheControl: "31536000",
+        });
+
+      if (!uploadErr) {
+        const { data: pubData } = supabase.storage
+          .from("exercise-media")
+          .getPublicUrl(storagePath);
+        if (pubData?.publicUrl) {
+          resolvedAvatarUrl = pubData.publicUrl;
+          await lpsOfflineDb.mediaCache
+            .put({
+              exerciseId: `avatar-${effectiveUserId}`,
+              remoteUrl: resolvedAvatarUrl,
+              blobDataUrl: snap.avatar_url as string,
+              mimeType: converted.mimeType,
+              updatedAt: Date.now(),
+            })
+            .catch(() => {});
+        }
+      }
+    }
+  }
+
+  const nowIso = snap.updated_at || new Date().toISOString();
+  const payload: Record<string, unknown> = {
+    user_id: effectiveUserId,
+    full_name: snap.full_name ?? null,
+    brand_name: snap.brand_name || "LPS Personal",
+    avatar_url: resolvedAvatarUrl,
+    cref: snap.cref ?? null,
+    bio: snap.bio ?? null,
+    whatsapp: snap.whatsapp ?? null,
+    instagram: snap.instagram ?? null,
+    default_rest_seconds: Number(snap.default_rest_seconds) || 60,
+    load_step_kg: Number(snap.load_step_kg) || 2.0,
+    default_session_minutes: Number(snap.default_session_minutes) || 60,
+    default_hourly_rate:
+      snap.default_hourly_rate !== null &&
+      snap.default_hourly_rate !== undefined &&
+      Number.isFinite(Number(snap.default_hourly_rate))
+        ? Number(snap.default_hourly_rate)
+        : null,
+    inactive_alert_days: Number(snap.inactive_alert_days) || 5,
+    whatsapp_confirm_template:
+      snap.whatsapp_confirm_template ||
+      "Fala {nome}, confirmado nosso treino hoje às {hora}?",
+    whatsapp_reengage_template:
+      snap.whatsapp_reengage_template ||
+      "Fala {nome}, tudo certo? Vi que faz uns dias sem treino por aqui, bora retomar?",
+    updated_at: nowIso,
+  };
+
+  const { error } = await withSyncTimeout(
+    supabase
+      .from("trainer_profiles")
+      .upsert(payload, { onConflict: "user_id" }),
+    10000,
+    `UPSERT public.trainer_profiles (${effectiveUserId})`
+  );
+
+  if (error) {
+    console.error(
+      `[LPS Sync Push Error] Falha do Supabase no UPSERT public.trainer_profiles (${effectiveUserId}):`,
+      {
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        hint: error.hint,
+      }
+    );
+    throw error;
+  }
+
+  // Reconcilia chave local caso o perfil tenha sido editado inicialmente como offline-trainer
+  if (snap.user_id !== effectiveUserId) {
+    await lpsOfflineDb.trainerProfiles.delete(snap.user_id).catch(() => {});
+  }
+  await lpsOfflineDb.trainerProfiles
+    .put({
+      ...snap,
+      user_id: effectiveUserId,
+      avatar_url: resolvedAvatarUrl,
+      updated_at: nowIso,
+      updatedAt: Date.now(),
+    })
+    .catch(() => {});
+}
+
 async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
   if (!isBrowser()) {
     return { flushedCount: 0, remainingCount: 0, error: null };
@@ -1756,6 +2110,13 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
 
         if (item.mutationType.startsWith("checkin_")) {
           await flushSingleCheckinMutation(supabase, item);
+          await lpsOfflineDb.syncQueue.delete(item.id);
+          flushedCount += 1;
+          continue;
+        }
+
+        if (item.mutationType === "profile_upsert") {
+          await flushSingleProfileMutation(supabase, item);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
@@ -1882,10 +2243,19 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
           `[LPS Sync Error] Falha completa ao sincronizar item ${item.id} (${item.mutationType}) com o Supabase. Item mantido na fila offline:`,
           itemErr
         );
-        lastErrorMessage =
+        const resolvedErr =
           itemErr instanceof Error
             ? itemErr.message
-            : "Erro inesperado ao comunicar com o Supabase.";
+            : typeof itemErr === "object" &&
+                itemErr !== null &&
+                "message" in itemErr &&
+                typeof (itemErr as { message?: unknown }).message === "string"
+              ? String((itemErr as { message: string }).message)
+              : "Erro inesperado ao comunicar com o Supabase.";
+        lastErrorMessage = resolvedErr;
+        await lpsOfflineDb.syncQueue
+          .update(item.id, { lastError: resolvedErr })
+          .catch(() => {});
       }
     }
 
@@ -1913,6 +2283,9 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
     }
 
     const remainingCount = await lpsOfflineDb.syncQueue.count();
+    if (flushedCount > 0 || remainingCount === 0) {
+      await recordLastSyncTimestamp();
+    }
     return {
       flushedCount,
       remainingCount,

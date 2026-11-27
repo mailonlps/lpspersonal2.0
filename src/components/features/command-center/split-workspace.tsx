@@ -54,6 +54,10 @@ import {
   upsertExerciseLogOfflineFirst,
 } from "@/lib/supabase/exercise-logs";
 import {
+  OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+  readOperationalDefaultsSync,
+} from "@/lib/supabase/trainer-profile";
+import {
   fetchOrCreateAthleteWorkout,
   updateExerciseVariablesInSupabase,
 } from "@/lib/supabase/workouts";
@@ -88,6 +92,26 @@ export function SplitWorkspace({
   trainerName,
 }: SplitWorkspaceProps) {
   const athleteSelection = useAthleteSelection();
+  const [loadStepKg, setLoadStepKg] = useState<number>(
+    () => readOperationalDefaultsSync().loadStepKg || 2
+  );
+
+  useEffect(() => {
+    setLoadStepKg(readOperationalDefaultsSync().loadStepKg || 2);
+    function handleOpsUpdated() {
+      setLoadStepKg(readOperationalDefaultsSync().loadStepKg || 2);
+    }
+    window.addEventListener(
+      OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+      handleOpsUpdated
+    );
+    return () => {
+      window.removeEventListener(
+        OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+        handleOpsUpdated
+      );
+    };
+  }, []);
   const [athletes, setAthletes] = useState<AthleteRecord[]>(
     initialAthletes.length > 0
       ? initialAthletes
@@ -880,22 +904,22 @@ export function SplitWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              handleAdjustLoadInGym(exercise.id, -2.5)
+                              handleAdjustLoadInGym(exercise.id, -loadStepKg)
                             }
                             className="flex min-h-[42px] items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-semibold text-zinc-300 active:scale-95"
                           >
                             <Minus className="h-3.5 w-3.5 text-gold" />
-                            2.5kg
+                            {loadStepKg}kg
                           </button>
                           <button
                             type="button"
                             onClick={() =>
-                              handleAdjustLoadInGym(exercise.id, 2.5)
+                              handleAdjustLoadInGym(exercise.id, loadStepKg)
                             }
                             className="flex min-h-[42px] items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-semibold text-zinc-300 active:scale-95"
                           >
                             <Plus className="h-3.5 w-3.5 text-gold" />
-                            2.5kg
+                            {loadStepKg}kg
                           </button>
                         </div>
                       </div>

@@ -59,6 +59,7 @@ import {
   readCachedTrainerProfile,
   resolveOfflineSafeTrainerSession,
 } from "@/lib/supabase/offline-auth";
+import { DEVICE_PREFERENCES_UPDATED_EVENT } from "@/lib/supabase/trainer-profile";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -307,14 +308,28 @@ export function AthletesCrmModule({
 
   // Hydrate viewMode preference from localStorage
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-      if (saved === "grid" || saved === "list") {
-        setViewMode(saved);
+    function syncStoredViewMode() {
+      try {
+        const saved = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+        if (saved === "grid" || saved === "list") {
+          setViewMode(saved);
+        }
+      } catch {
+        // Ignore storage restrictions
       }
-    } catch {
-      // Ignore storage restrictions
     }
+
+    syncStoredViewMode();
+    window.addEventListener(
+      DEVICE_PREFERENCES_UPDATED_EVENT,
+      syncStoredViewMode
+    );
+    return () => {
+      window.removeEventListener(
+        DEVICE_PREFERENCES_UPDATED_EVENT,
+        syncStoredViewMode
+      );
+    };
   }, []);
 
   function handleChangeViewMode(nextMode: ViewMode) {

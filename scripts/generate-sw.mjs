@@ -47,6 +47,7 @@ export function generateServiceWorkerFile(rootDir = process.cwd(), explicitBuild
     "/factory-floor",
     "/loads",
     "/agenda",
+    "/settings",
     "/auth",
     "/manifest.webmanifest",
     "/icons/icon-192.svg",

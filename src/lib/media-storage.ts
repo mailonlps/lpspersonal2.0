@@ -385,3 +385,119 @@ export async function getCachedCheckinPhotoOffline(
   if (!checkinId) return null;
   return getCachedExerciseMediaOffline(`checkin-${checkinId}`);
 }
+
+/**
+ * Pipeline Offline-First para foto/logo do treinador (Configurações & Perfil):
+ * - Normaliza e comprime a imagem no navegador via <canvas>.
+ * - Guarda imediatamente o Data URI no mediaCache do Dexie (`avatar-${userId}`).
+ * - Quando online, envia para o bucket `exercise-media` na pasta `avatars/`.
+ */
+export async function processAndUploadTrainerAvatar(params: {
+  userId: string;
+  source: File | Blob | string;
+}): Promise<{
+  avatarUrl: string;
+  offlineDataUrl: string;
+  uploadedToStorageBucket: boolean;
+}> {
+  const { userId, source } = params;
+  const effectiveUserId = userId || readCachedTrainerProfile()?.id || "trainer";
+  const { blob, blobDataUrl, mimeType, extension } =
+    await normalizeImageToBlobAndDataUrl(source);
+
+  let avatarUrl = blobDataUrl;
+  let uploadedToStorageBucket = false;
+  const cacheKey = `avatar-${effectiveUserId}`;
+
+  try {
+    await lpsOfflineDb.mediaCache.put({
+      exerciseId: cacheKey,
+      remoteUrl: avatarUrl,
+      blobDataUrl,
+      mimeType,
+      updatedAt: Date.now(),
+    });
+  } catch (cacheErr) {
+    console.error(
+      "[LPS Media Storage] Erro ao guardar avatar do treinador no mediaCache:",
+      cacheErr
+    );
+  }
+
+  const isOnline =
+    typeof navigator !== "undefined" ? navigator.onLine : true;
+  const supabase = createClient();
+
+  if (isOnline && supabase) {
+    try {
+      const filePath = `avatars/${effectiveUserId}/avatar-${Date.now()}.${extension}`;
+
+      let { error: uploadErr } = await supabase.storage
+        .from(EXERCISE_MEDIA_BUCKET)
+        .upload(filePath, blob, {
+          upsert: true,
+          contentType: mimeType,
+          cacheControl: "31536000",
+        });
+
+      if (uploadErr) {
+        await supabase.storage
+          .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
+          .catch(() => null);
+
+        const retryRes = await supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .upload(filePath, blob, {
+            upsert: true,
+            contentType: mimeType,
+            cacheControl: "31536000",
+          });
+        uploadErr = retryRes.error;
+      }
+
+      if (!uploadErr) {
+        const { data: publicUrlData } = supabase.storage
+          .from(EXERCISE_MEDIA_BUCKET)
+          .getPublicUrl(filePath);
+
+        if (publicUrlData?.publicUrl) {
+          avatarUrl = publicUrlData.publicUrl;
+          uploadedToStorageBucket = true;
+
+          await lpsOfflineDb.mediaCache
+            .put({
+              exerciseId: cacheKey,
+              remoteUrl: avatarUrl,
+              blobDataUrl,
+              mimeType,
+              updatedAt: Date.now(),
+            })
+            .catch(() => {});
+        }
+      } else {
+        console.warn(
+          "[LPS Media Storage] Falha ao enviar foto para avatars/ no Storage; mantendo Data URI seguro:",
+          uploadErr.message
+        );
+      }
+    } catch (err) {
+      console.error(
+        "[LPS Media Storage] Exceção no upload de avatar do treinador:",
+        err
+      );
+    }
+  }
+
+  return {
+    avatarUrl,
+    offlineDataUrl: blobDataUrl,
+    uploadedToStorageBucket,
+  };
+}
+
+export async function getCachedTrainerAvatarOffline(
+  userId: string
+): Promise<string | null> {
+  if (!userId) return null;
+  return getCachedExerciseMediaOffline(`avatar-${userId}`);
+}

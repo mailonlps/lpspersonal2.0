@@ -53,6 +53,14 @@ import {
   getLocalIsoDate,
   upsertExerciseLogOfflineFirst,
 } from "@/lib/supabase/exercise-logs";
+import {
+  DEVICE_PREFERENCES_UPDATED_EVENT,
+  OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+  readDevicePreferencesSync,
+  readOperationalDefaultsSync,
+  type DevicePreferences,
+  type OperationalDefaults,
+} from "@/lib/supabase/trainer-profile";
 import { fetchOrCreateAthleteWorkout } from "@/lib/supabase/workouts";
 import type {
   AthleteRecord,
@@ -72,6 +80,47 @@ function formatTimer(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function triggerRestCompleteAlert(): void {
+  if (typeof window === "undefined") return;
+
+  try {
+    if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+      navigator.vibrate([200, 100, 200]);
+    }
+  } catch {
+    // Fallback silencioso caso vibração não seja suportada
+  }
+
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.14);
+
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 450);
+  } catch {
+    // Fallback silencioso caso áudio esteja restrito pelo navegador
+  }
 }
 
 export function FactoryFloorView({
@@ -101,10 +150,109 @@ export function FactoryFloorView({
     string | null
   >(null);
 
+  // Padrões Operacionais & Preferências do Dispositivo (/settings)
+  const [operationalDefaults, setOperationalDefaults] =
+    useState<OperationalDefaults>(() => readOperationalDefaultsSync());
+  const [devicePrefs, setDevicePrefs] = useState<DevicePreferences>(() =>
+    readDevicePreferencesSync()
+  );
+
   // Gym Rest Countdown Timer State
-  const [restSecondsLeft, setRestSecondsLeft] = useState<number>(90);
-  const [restTargetDuration, setRestTargetDuration] = useState<number>(90);
+  const [restSecondsLeft, setRestSecondsLeft] = useState<number>(
+    () => readOperationalDefaultsSync().defaultRestSeconds
+  );
+  const [restTargetDuration, setRestTargetDuration] = useState<number>(
+    () => readOperationalDefaultsSync().defaultRestSeconds
+  );
   const [isTimerRunning, setIsTimerRunning] = useState<boolean>(false);
+
+  useEffect(() => {
+    const ops = readOperationalDefaultsSync();
+    setOperationalDefaults(ops);
+    setDevicePrefs(readDevicePreferencesSync());
+    setRestTargetDuration(ops.defaultRestSeconds);
+    setRestSecondsLeft(ops.defaultRestSeconds);
+
+    function handleOpsUpdated() {
+      const nextOps = readOperationalDefaultsSync();
+      setOperationalDefaults(nextOps);
+      setRestTargetDuration((prevTarget) => {
+        setRestSecondsLeft((prevLeft) =>
+          prevLeft === prevTarget ? nextOps.defaultRestSeconds : prevLeft
+        );
+        return nextOps.defaultRestSeconds;
+      });
+    }
+
+    function handleDeviceUpdated() {
+      setDevicePrefs(readDevicePreferencesSync());
+    }
+
+    window.addEventListener(
+      OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+      handleOpsUpdated
+    );
+    window.addEventListener(
+      DEVICE_PREFERENCES_UPDATED_EVENT,
+      handleDeviceUpdated
+    );
+
+    return () => {
+      window.removeEventListener(
+        OPERATIONAL_DEFAULTS_UPDATED_EVENT,
+        handleOpsUpdated
+      );
+      window.removeEventListener(
+        DEVICE_PREFERENCES_UPDATED_EVENT,
+        handleDeviceUpdated
+      );
+    };
+  }, []);
+
+  // Screen Wake Lock API (ativado automaticamente ao abrir /factory-floor quando ligado nas Preferências)
+  useEffect(() => {
+    if (!devicePrefs.keepScreenAwake) return;
+    if (typeof navigator === "undefined" || !("wakeLock" in navigator)) {
+      return;
+    }
+
+    let cancelled = false;
+    let activeSentinel: { release: () => Promise<void> } | null = null;
+
+    async function acquireWakeLock() {
+      if (cancelled || document.visibilityState !== "visible") return;
+      try {
+        const navWithWake = navigator as Navigator & {
+          wakeLock?: {
+            request: (type: "screen") => Promise<{ release: () => Promise<void> }>;
+          };
+        };
+        if (navWithWake.wakeLock) {
+          activeSentinel = await navWithWake.wakeLock.request("screen");
+        }
+      } catch {
+        // Fallback silencioso se o navegador ou bateria bloquear o Wake Lock
+      }
+    }
+
+    void acquireWakeLock();
+
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible") {
+        void acquireWakeLock();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      if (activeSentinel) {
+        void activeSentinel.release().catch(() => {});
+      }
+    };
+  }, [devicePrefs.keepScreenAwake]);
 
   // Floating Execution Media Player State (Offline-First Image vs Online YouTube)
   const [activeMediaExerciseId, setActiveMediaExerciseId] = useState<
@@ -306,6 +454,9 @@ export function FactoryFloorView({
       setRestSecondsLeft((prev) => {
         if (prev <= 1) {
           setIsTimerRunning(false);
+          if (devicePrefs.restSoundAndVibration) {
+            triggerRestCompleteAlert();
+          }
           return restTargetDuration;
         }
         return prev - 1;
@@ -313,7 +464,7 @@ export function FactoryFloorView({
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [isTimerRunning, restTargetDuration]);
+  }, [isTimerRunning, restTargetDuration, devicePrefs.restSoundAndVibration]);
 
   const activeAthletes = athletes.filter((a) => a.status === "ativo");
   const selectedAthlete =
@@ -407,7 +558,10 @@ export function FactoryFloorView({
       );
 
       if (isEntireBlockNowCompleted) {
-        const blockRest = parentBlock.restSecondsAtEnd || 90;
+        const blockRest =
+          parentBlock.restSecondsAtEnd ||
+          operationalDefaults.defaultRestSeconds ||
+          60;
         setTransitionHintMessage(null);
         setRestTargetDuration(blockRest);
         setRestSecondsLeft(blockRest);
@@ -476,7 +630,8 @@ export function FactoryFloorView({
     setExercises(nextExercises);
 
     if (nextCompletedState) {
-      const blockRest = block.restSecondsAtEnd || 90;
+      const blockRest =
+        block.restSecondsAtEnd || operationalDefaults.defaultRestSeconds || 60;
       setTransitionHintMessage(null);
       setRestTargetDuration(blockRest);
       setRestSecondsLeft(blockRest);
@@ -1008,13 +1163,13 @@ export function FactoryFloorView({
                                       event.stopPropagation();
                                       void handleFatFingerLoadAdjust(
                                         exercise.id,
-                                        -2.5
+                                        -(operationalDefaults.loadStepKg || 2)
                                       );
                                     }}
                                     className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-bold text-zinc-200 active:scale-95"
                                   >
                                     <Minus className="h-4 w-4 text-gold" />
-                                    <span>2.5 kg</span>
+                                    <span>{operationalDefaults.loadStepKg || 2} kg</span>
                                   </button>
 
                                   <button
@@ -1023,13 +1178,13 @@ export function FactoryFloorView({
                                       event.stopPropagation();
                                       void handleFatFingerLoadAdjust(
                                         exercise.id,
-                                        2.5
+                                        operationalDefaults.loadStepKg || 2
                                       );
                                     }}
                                     className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-gold/40 bg-gold/10 px-3 text-xs font-bold text-gold active:scale-95"
                                   >
                                     <Plus className="h-4 w-4" />
-                                    <span>2.5 kg</span>
+                                    <span>{operationalDefaults.loadStepKg || 2} kg</span>
                                   </button>
                                 </div>
 
@@ -1161,24 +1316,30 @@ export function FactoryFloorView({
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          void handleFatFingerLoadAdjust(exercise.id, -2.5);
+                          void handleFatFingerLoadAdjust(
+                            exercise.id,
+                            -(operationalDefaults.loadStepKg || 2)
+                          );
                         }}
                         className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-bold text-zinc-200 active:scale-95"
                       >
                         <Minus className="h-4 w-4 text-gold" />
-                        <span>2.5 kg</span>
+                        <span>{operationalDefaults.loadStepKg || 2} kg</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          void handleFatFingerLoadAdjust(exercise.id, 2.5);
+                          void handleFatFingerLoadAdjust(
+                            exercise.id,
+                            operationalDefaults.loadStepKg || 2
+                          );
                         }}
                         className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-gold/40 bg-gold/10 px-3 text-xs font-bold text-gold active:scale-95"
                       >
                         <Plus className="h-4 w-4" />
-                        <span>2.5 kg</span>
+                        <span>{operationalDefaults.loadStepKg || 2} kg</span>
                       </button>
                     </div>
 

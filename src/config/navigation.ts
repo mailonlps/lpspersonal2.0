@@ -49,7 +49,7 @@ export const LPS_NAV_ITEMS: NavItem[] = [
     id: "settings",
     label: "Configurações LPS",
     shortLabel: "Ajustes",
-    href: "/",
+    href: "/settings",
     icon: Settings,
   },
 ];

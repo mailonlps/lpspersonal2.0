@@ -35,7 +35,10 @@ import {
   readCachedTrainerProfile,
   resolveOfflineSafeTrainerSession,
   saveCachedTrainerProfileFromUser,
+  TRAINER_PROFILE_UPDATED_EVENT,
+  type CachedTrainerProfile,
 } from "@/lib/supabase/offline-auth";
+import { getCachedTrainerAvatarOffline } from "@/lib/media-storage";
 import type { AthleteRecord } from "@/types/lps";
 import { cn } from "@/lib/utils";
 
@@ -85,15 +88,18 @@ export function DesktopSidebar({
   const router = useRouter();
   const pathname = usePathname();
   const athleteSelection = useAthleteSelection();
-  const [activeId, setActiveId] = useState<string>("command-center");
   const [trainerInfo, setTrainerInfo] = useState<{
     name: string;
     initials: string;
     subtitle: string;
+    brandName: string;
+    avatarSrc: string | null;
   }>({
     name: "Treinador LPS",
     initials: "LP",
     subtitle: "Sessão Ativa",
+    brandName: "LPS",
+    avatarSrc: null,
   });
   const [athletesList, setAthletesList] =
     useState<AthleteRecord[]>(initialAthletes);
@@ -129,13 +135,36 @@ export function DesktopSidebar({
     const supabase = createClient();
     let isMounted = true;
 
+    function applyCachedProfile(profile: CachedTrainerProfile) {
+      const displayBrand =
+        profile.brandName && profile.brandName !== "LPS Personal"
+          ? profile.brandName
+          : "LPS";
+      setTrainerInfo((prev) => ({
+        name: profile.trainerName,
+        initials: profile.initials,
+        subtitle: profile.email || "Sessão Autenticada",
+        brandName: displayBrand,
+        avatarSrc: profile.avatarUrl ?? prev.avatarSrc ?? null,
+      }));
+      if (profile.id) {
+        void getCachedTrainerAvatarOffline(profile.id).then((offlineAvatar) => {
+          if (!isMounted) return;
+          if (offlineAvatar) {
+            setTrainerInfo((prev) => ({
+              ...prev,
+              avatarSrc: offlineAvatar,
+            }));
+          } else if (!profile.avatarUrl) {
+            setTrainerInfo((prev) => ({ ...prev, avatarSrc: null }));
+          }
+        });
+      }
+    }
+
     const cachedTrainer = readCachedTrainerProfile();
     if (cachedTrainer) {
-      setTrainerInfo({
-        name: cachedTrainer.trainerName,
-        initials: cachedTrainer.initials,
-        subtitle: cachedTrainer.email || "Sessão Autenticada",
-      });
+      applyCachedProfile(cachedTrainer);
     }
 
     async function hydrateSidebarData() {
@@ -148,11 +177,7 @@ export function DesktopSidebar({
 
       const { profile } = await resolveOfflineSafeTrainerSession();
       if (isMounted && profile) {
-        setTrainerInfo({
-          name: profile.trainerName,
-          initials: profile.initials,
-          subtitle: profile.email || "Sessão Autenticada",
-        });
+        applyCachedProfile(profile);
       }
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -191,8 +216,22 @@ export function DesktopSidebar({
       }
     }
 
+    function handleTrainerProfileUpdated(event: Event) {
+      const customEvent = event as CustomEvent<{
+        profile?: CachedTrainerProfile;
+      }>;
+      const next = customEvent.detail?.profile ?? readCachedTrainerProfile();
+      if (next && isMounted) {
+        applyCachedProfile(next);
+      }
+    }
+
     window.addEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
     window.addEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
+    window.addEventListener(
+      TRAINER_PROFILE_UPDATED_EVENT,
+      handleTrainerProfileUpdated
+    );
 
     const authSubscription = supabase?.auth.onAuthStateChange(
       (_event, session) => {
@@ -200,11 +239,7 @@ export function DesktopSidebar({
         const user = session?.user;
         if (user) {
           const saved = saveCachedTrainerProfileFromUser(user);
-          setTrainerInfo({
-            name: saved.trainerName,
-            initials: saved.initials,
-            subtitle: saved.email || "Sessão Autenticada",
-          });
+          applyCachedProfile(saved);
         }
       }
     );
@@ -213,6 +248,10 @@ export function DesktopSidebar({
       isMounted = false;
       window.removeEventListener(ATHLETES_UPDATED_EVENT, handleAthletesUpdated);
       window.removeEventListener(ATHLETE_SELECTED_EVENT, handleAthleteSelected);
+      window.removeEventListener(
+        TRAINER_PROFILE_UPDATED_EVENT,
+        handleTrainerProfileUpdated
+      );
       authSubscription?.data.subscription.unsubscribe();
     };
   }, []);
@@ -300,17 +339,26 @@ export function DesktopSidebar({
           )}
         >
           <div className="flex items-center gap-3 overflow-hidden">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold/50 bg-gold/10 text-gold shadow-gold-sm">
-              <Sparkles className="h-5 w-5" />
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-gold/50 bg-gold/10 text-gold shadow-gold-sm">
+              {trainerInfo.avatarSrc ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={trainerInfo.avatarSrc}
+                  alt={trainerInfo.brandName}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <Sparkles className="h-5 w-5" />
+              )}
             </div>
 
             {isExpanded ? (
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-base font-bold tracking-wider text-zinc-100">
-                    LPS
+                  <span className="truncate text-base font-bold tracking-wider text-zinc-100">
+                    {trainerInfo.brandName}
                   </span>
-                  <span className="rounded-md border border-gold/40 bg-gold/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-widest text-gold">
+                  <span className="shrink-0 rounded-md border border-gold/40 bg-gold/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-widest text-gold">
                     PRO
                   </span>
                 </div>
@@ -374,11 +422,14 @@ export function DesktopSidebar({
                     ? pathname?.startsWith("/loads")
                     : item.id === "schedule"
                       ? pathname?.startsWith("/agenda")
-                      : activeId === item.id &&
-                        !pathname?.startsWith("/factory-floor") &&
-                        !pathname?.startsWith("/athletes") &&
-                        !pathname?.startsWith("/loads") &&
-                        !pathname?.startsWith("/agenda");
+                      : item.id === "settings"
+                        ? pathname?.startsWith("/settings")
+                        : item.id === "command-center" &&
+                          !pathname?.startsWith("/factory-floor") &&
+                          !pathname?.startsWith("/athletes") &&
+                          !pathname?.startsWith("/loads") &&
+                          !pathname?.startsWith("/agenda") &&
+                          !pathname?.startsWith("/settings");
             const dynamicBadge =
               item.id === "students" ? String(athletesCount) : item.badge;
 
@@ -401,7 +452,6 @@ export function DesktopSidebar({
                   type="button"
                   title={isCollapsed ? item.label : undefined}
                   onClick={() => {
-                    setActiveId(item.id);
                     if (isCommandCenterItem) {
                       setIsCommandCenterFlyoutOpen((prev) => !prev);
                     }
@@ -612,9 +662,23 @@ export function DesktopSidebar({
                 : "justify-between gap-2.5 px-3 py-2"
             )}
           >
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-gold/40 bg-zinc-900 text-xs font-bold text-gold">
-              {trainerInfo.initials}
-            </div>
+            <button
+              type="button"
+              onClick={() => router.push("/settings")}
+              title="Abrir Configurações & Perfil"
+              className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-gold/40 bg-zinc-900 text-xs font-bold text-gold transition-colors hover:border-gold"
+            >
+              {trainerInfo.avatarSrc ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={trainerInfo.avatarSrc}
+                  alt={trainerInfo.name}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                trainerInfo.initials
+              )}
+            </button>
 
             {isExpanded ? (
               <div className="min-w-0 flex-1">

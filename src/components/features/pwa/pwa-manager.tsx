@@ -9,6 +9,7 @@ const CORE_APP_SHELL_ROUTES = [
   "/factory-floor",
   "/loads",
   "/agenda",
+  "/settings",
 ];
 
 export function PwaManager() {
