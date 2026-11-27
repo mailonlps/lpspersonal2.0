@@ -71,6 +71,7 @@ export interface ExercisePrescription {
 
 export interface ExerciseLogRecord {
   id: string;
+  trainer_id?: string;
   athlete_id: string;
   workout_id?: string | null;
   exercise_id?: string | null;
@@ -95,6 +96,7 @@ export type AppointmentStatus =
 
 export interface AppointmentRecord {
   id: string;
+  trainer_id?: string;
   athlete_id?: string | null;
   title?: string | null;
   is_block: boolean;
@@ -114,6 +116,7 @@ export type CheckinSessionType = "with_trainer" | "solo";
 
 export interface TrainingCheckinRecord {
   id: string;
+  trainer_id?: string;
   athlete_id: string;
   appointment_id?: string | null;
   workout_id?: string | null;

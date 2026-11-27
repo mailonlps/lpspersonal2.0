@@ -4,7 +4,10 @@ import {
   lpsOfflineDb,
 } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
-import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
+import {
+  getActiveSupabaseSessionUserId,
+  readCachedTrainerProfile,
+} from "@/lib/supabase/offline-auth";
 
 const EXERCISE_MEDIA_BUCKET = "exercise-media";
 
@@ -306,63 +309,65 @@ export async function processAndUploadCheckinPhoto(params: {
     );
   }
 
-  // 2. Se online, faz upload na pasta checkins/ do Supabase Storage
+  // 2. Se online e com sessão autenticada ativa, faz upload na pasta checkins/ do Supabase Storage
   const isOnline =
     typeof navigator !== "undefined" ? navigator.onLine : true;
   const supabase = createClient();
 
   if (isOnline && supabase) {
     try {
-      const ownerPrefix = readCachedTrainerProfile()?.id || "trainer";
-      const filePath = `checkins/${ownerPrefix}/${checkinId}/photo-${Date.now()}.${extension}`;
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (authUserId) {
+        const filePath = `checkins/${authUserId}/${checkinId}/photo-${Date.now()}.${extension}`;
 
-      let { error: uploadErr } = await supabase.storage
-        .from(EXERCISE_MEDIA_BUCKET)
-        .upload(filePath, blob, {
-          upsert: true,
-          contentType: mimeType,
-          cacheControl: "31536000",
-        });
-
-      if (uploadErr) {
-        await supabase.storage
-          .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
-          .catch(() => null);
-
-        const retryRes = await supabase.storage
+        let { error: uploadErr } = await supabase.storage
           .from(EXERCISE_MEDIA_BUCKET)
           .upload(filePath, blob, {
             upsert: true,
             contentType: mimeType,
             cacheControl: "31536000",
           });
-        uploadErr = retryRes.error;
-      }
 
-      if (!uploadErr) {
-        const { data: publicUrlData } = supabase.storage
-          .from(EXERCISE_MEDIA_BUCKET)
-          .getPublicUrl(filePath);
+        if (uploadErr) {
+          await supabase.storage
+            .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
+            .catch(() => null);
 
-        if (publicUrlData?.publicUrl) {
-          photoUrl = publicUrlData.publicUrl;
-          uploadedToStorageBucket = true;
-
-          await lpsOfflineDb.mediaCache
-            .put({
-              exerciseId: cacheKey,
-              remoteUrl: photoUrl,
-              blobDataUrl,
-              mimeType,
-              updatedAt: Date.now(),
-            })
-            .catch(() => {});
+          const retryRes = await supabase.storage
+            .from(EXERCISE_MEDIA_BUCKET)
+            .upload(filePath, blob, {
+              upsert: true,
+              contentType: mimeType,
+              cacheControl: "31536000",
+            });
+          uploadErr = retryRes.error;
         }
-      } else {
-        console.warn(
-          "[LPS Media Storage] Falha ao enviar foto para checkins/ no Storage; mantendo Data URI seguro:",
-          uploadErr.message
-        );
+
+        if (!uploadErr) {
+          const { data: publicUrlData } = supabase.storage
+            .from(EXERCISE_MEDIA_BUCKET)
+            .getPublicUrl(filePath);
+
+          if (publicUrlData?.publicUrl) {
+            photoUrl = publicUrlData.publicUrl;
+            uploadedToStorageBucket = true;
+
+            await lpsOfflineDb.mediaCache
+              .put({
+                exerciseId: cacheKey,
+                remoteUrl: photoUrl,
+                blobDataUrl,
+                mimeType,
+                updatedAt: Date.now(),
+              })
+              .catch(() => {});
+          }
+        } else {
+          console.warn(
+            "[LPS Media Storage] Falha ao enviar foto para checkins/ no Storage; mantendo Data URI seguro:",
+            uploadErr.message
+          );
+        }
       }
     } catch (err) {
       console.error(
@@ -430,55 +435,58 @@ export async function processAndUploadTrainerAvatar(params: {
 
   if (isOnline && supabase) {
     try {
-      const filePath = `avatars/${effectiveUserId}/avatar-${Date.now()}.${extension}`;
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (authUserId) {
+        const filePath = `avatars/${authUserId}/avatar-${Date.now()}.${extension}`;
 
-      let { error: uploadErr } = await supabase.storage
-        .from(EXERCISE_MEDIA_BUCKET)
-        .upload(filePath, blob, {
-          upsert: true,
-          contentType: mimeType,
-          cacheControl: "31536000",
-        });
-
-      if (uploadErr) {
-        await supabase.storage
-          .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
-          .catch(() => null);
-
-        const retryRes = await supabase.storage
+        let { error: uploadErr } = await supabase.storage
           .from(EXERCISE_MEDIA_BUCKET)
           .upload(filePath, blob, {
             upsert: true,
             contentType: mimeType,
             cacheControl: "31536000",
           });
-        uploadErr = retryRes.error;
-      }
 
-      if (!uploadErr) {
-        const { data: publicUrlData } = supabase.storage
-          .from(EXERCISE_MEDIA_BUCKET)
-          .getPublicUrl(filePath);
+        if (uploadErr) {
+          await supabase.storage
+            .createBucket(EXERCISE_MEDIA_BUCKET, { public: true })
+            .catch(() => null);
 
-        if (publicUrlData?.publicUrl) {
-          avatarUrl = publicUrlData.publicUrl;
-          uploadedToStorageBucket = true;
-
-          await lpsOfflineDb.mediaCache
-            .put({
-              exerciseId: cacheKey,
-              remoteUrl: avatarUrl,
-              blobDataUrl,
-              mimeType,
-              updatedAt: Date.now(),
-            })
-            .catch(() => {});
+          const retryRes = await supabase.storage
+            .from(EXERCISE_MEDIA_BUCKET)
+            .upload(filePath, blob, {
+              upsert: true,
+              contentType: mimeType,
+              cacheControl: "31536000",
+            });
+          uploadErr = retryRes.error;
         }
-      } else {
-        console.warn(
-          "[LPS Media Storage] Falha ao enviar foto para avatars/ no Storage; mantendo Data URI seguro:",
-          uploadErr.message
-        );
+
+        if (!uploadErr) {
+          const { data: publicUrlData } = supabase.storage
+            .from(EXERCISE_MEDIA_BUCKET)
+            .getPublicUrl(filePath);
+
+          if (publicUrlData?.publicUrl) {
+            avatarUrl = publicUrlData.publicUrl;
+            uploadedToStorageBucket = true;
+
+            await lpsOfflineDb.mediaCache
+              .put({
+                exerciseId: cacheKey,
+                remoteUrl: avatarUrl,
+                blobDataUrl,
+                mimeType,
+                updatedAt: Date.now(),
+              })
+              .catch(() => {});
+          }
+        } else {
+          console.warn(
+            "[LPS Media Storage] Falha ao enviar foto para avatars/ no Storage; mantendo Data URI seguro:",
+            uploadErr.message
+          );
+        }
       }
     } catch (err) {
       console.error(

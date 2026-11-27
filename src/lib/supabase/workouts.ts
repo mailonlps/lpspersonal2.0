@@ -7,7 +7,10 @@ import {
 } from "@/lib/dexie";
 import { buildOfflineBiomechanicsSvgDataUrl } from "@/lib/media-catalog";
 import { createClient } from "@/lib/supabase/client";
-import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
+import {
+  getActiveSupabaseSessionUserId,
+  getCachedTrainerUserId,
+} from "@/lib/supabase/offline-auth";
 import type { ExercisePrescription, WorkoutRecord } from "@/types/lps";
 
 export interface BaseExerciseTemplate {
@@ -280,7 +283,7 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
     return { workout: null, exercises: [], totalWorkoutsCount: 0 };
   }
 
-  const trainerId = readCachedTrainerProfile()?.id ?? "";
+  const trainerId = getCachedTrainerUserId();
   const metaMap: WorkoutsMetadataMap = readLocalFallbackWorkouts();
 
   // 1. Leitura local imediata (Dexie IndexedDB + localStorage) — zero dependência de rede
@@ -345,54 +348,66 @@ export async function fetchOrCreateAthleteWorkout(athleteId: string): Promise<{
   }
 
   try {
-    // 2. Consulta remota em public.workouts (sem bloquear em auth.getUser)
-    const { data: workoutRows, error: workoutErr } = await supabase
-      .from("workouts")
-      .select("*")
-      .eq("athlete_id", athleteId)
-      .order("created_at", { ascending: false })
-      .limit(1);
-
-    if (!workoutErr && workoutRows && workoutRows.length > 0) {
-      const first = workoutRows[0] as Record<string, unknown>;
-      const activeWorkout: WorkoutRecord = {
-        id: String(first.id),
-        athlete_id: String(first.athlete_id ?? athleteId),
-        trainer_id: String(first.trainer_id ?? trainerId),
-        title: String(
-          first.name ?? first.title ?? "Microciclo A • Hipertrofia & Força"
-        ),
-        status: first.status === "arquivado" ? "arquivado" : "ativo",
-        created_at: String(first.created_at ?? new Date().toISOString()),
-      };
-
-      const rawContent = first.content as
-        | { exercises?: unknown[]; workoutTitle?: string }
-        | null
-        | undefined;
-
-      let mappedExercises: ExercisePrescription[] = [];
-
-      if (rawContent && Array.isArray(rawContent.exercises)) {
-        mappedExercises = rawContent.exercises
-          .map((row, idx) =>
-            mapExerciseRow(row as Record<string, unknown>, idx)
-          )
-          .sort((a, b) => a.order - b.order);
-      } else if (localExercises.length > 0) {
-        mappedExercises = localExercises;
+    // 2. Consulta remota em public.workouts somente com sessão autenticada válida (RLS estrito)
+    const authUserId = await getActiveSupabaseSessionUserId(supabase);
+    if (!authUserId) {
+      if (localWorkout) {
+        return {
+          workout: localWorkout,
+          exercises: localExercises,
+          totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
+        };
       }
+    } else {
+      const { data: workoutRows, error: workoutErr } = await supabase
+        .from("workouts")
+        .select("*")
+        .eq("athlete_id", athleteId)
+        .eq("trainer_id", authUserId)
+        .order("created_at", { ascending: false })
+        .limit(1);
 
-      await syncMetadataBundle(athleteId, {
-        workout: activeWorkout,
-        exercises: mappedExercises,
-      });
+      if (!workoutErr && workoutRows && workoutRows.length > 0) {
+        const first = workoutRows[0] as Record<string, unknown>;
+        const activeWorkout: WorkoutRecord = {
+          id: String(first.id),
+          athlete_id: String(first.athlete_id ?? athleteId),
+          trainer_id: String(first.trainer_id ?? authUserId ?? trainerId),
+          title: String(
+            first.name ?? first.title ?? "Microciclo A • Hipertrofia & Força"
+          ),
+          status: first.status === "arquivado" ? "arquivado" : "ativo",
+          created_at: String(first.created_at ?? new Date().toISOString()),
+        };
 
-      return {
-        workout: activeWorkout,
-        exercises: mappedExercises,
-        totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
-      };
+        const rawContent = first.content as
+          | { exercises?: unknown[]; workoutTitle?: string }
+          | null
+          | undefined;
+
+        let mappedExercises: ExercisePrescription[] = [];
+
+        if (rawContent && Array.isArray(rawContent.exercises)) {
+          mappedExercises = rawContent.exercises
+            .map((row, idx) =>
+              mapExerciseRow(row as Record<string, unknown>, idx)
+            )
+            .sort((a, b) => a.order - b.order);
+        } else if (localExercises.length > 0) {
+          mappedExercises = localExercises;
+        }
+
+        await syncMetadataBundle(athleteId, {
+          workout: activeWorkout,
+          exercises: mappedExercises,
+        });
+
+        return {
+          workout: activeWorkout,
+          exercises: mappedExercises,
+          totalWorkoutsCount: Math.max(1, Object.keys(metaMap).length),
+        };
+      }
     }
   } catch (err) {
     console.warn("[LPS Workouts] Falha no pull remoto, usando cache local:", err);

@@ -9,7 +9,10 @@ import {
   lpsOfflineDb,
 } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
-import { readCachedTrainerProfile } from "@/lib/supabase/offline-auth";
+import {
+  getActiveSupabaseSessionUserId,
+  getCachedTrainerUserId,
+} from "@/lib/supabase/offline-auth";
 import type { AthleteRecord, AthleteStatus } from "@/types/lps";
 
 export const ATHLETES_UPDATED_EVENT = "lps:athletes-updated";
@@ -20,10 +23,10 @@ export const INACTIVE_RETENTION_DAYS = 160;
 const LOCAL_ATHLETES_KEY = "lps_fallback_athletes";
 const LOCAL_CRM_EXTRAS_KEY = "lps_athlete_crm_extras";
 
-// Colunas de CRM na tabela public.athletes do Supabase (com suporte a fallback caso a migração ainda não tenha sido aplicada)
+// Colunas de CRM na tabela public.athletes do Supabase (multi-tenant com trainer_id)
 const ATHLETE_FULL_SELECT =
-  "id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at";
-const ATHLETE_CORE_SELECT = "id, name, email, status, created_at";
+  "id, trainer_id, name, email, status, telefone, objetivo, tags, observacoes_medicas, inativado_em, created_at";
+const ATHLETE_CORE_SELECT = "id, trainer_id, name, email, status, created_at";
 
 interface LocalCrmExtras {
   telefone?: string | null;
@@ -510,6 +513,13 @@ export async function fetchAllAthletesFromSupabase(options?: {
         return cachedFromLocal;
       }
 
+      // Garante sessão autenticada válida antes de consultar sob RLS estrito (evita 401/403 e purga indevida)
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (!authUserId) {
+        inMemoryAthletesCache = cachedFromLocal;
+        return cachedFromLocal;
+      }
+
       // 2. Query com as colunas completas de CRM da tabela public.athletes
       let rows: unknown[] | null = null;
       let queryError: { code?: string; message: string } | null = null;
@@ -657,7 +667,7 @@ export async function createAthleteInSupabase(
   input: AthleteMutationInput
 ): Promise<{ data: AthleteRecord | null; error: string | null }> {
   try {
-    const trainerId = readCachedTrainerProfile()?.id ?? "";
+    const trainerId = getCachedTrainerUserId();
 
     const trimmedName = input.name.trim();
     const trimmedEmail = input.email.trim().toLowerCase();
@@ -747,7 +757,7 @@ export async function updateAthleteInSupabase(
     if (!currentAthlete) {
       currentAthlete = {
         id: athleteId,
-        trainer_id: "",
+        trainer_id: getCachedTrainerUserId(),
         name: patch.name?.trim() ?? "Atleta",
         email: patch.email?.trim().toLowerCase() ?? "",
         status: patch.status ?? "ativo",
@@ -767,6 +777,7 @@ export async function updateAthleteInSupabase(
 
     const updatedRecord: AthleteRecord = {
       ...currentAthlete,
+      trainer_id: currentAthlete.trainer_id || getCachedTrainerUserId(),
       name:
         patch.name !== undefined ? patch.name.trim() : currentAthlete.name,
       email:
@@ -887,7 +898,7 @@ export async function deleteAthletePermanentlyFromSupabase(
         email: "",
         status: "inativo",
         created_at: "",
-        trainer_id: "",
+        trainer_id: getCachedTrainerUserId(),
       },
       mutationType: "athlete_delete",
     });

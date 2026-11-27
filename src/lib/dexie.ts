@@ -1245,7 +1245,8 @@ export async function flushOfflineQueueToSupabase(): Promise<FlushQueueResult> {
 
 async function flushSingleAthleteMutation(
   supabase: ReturnType<typeof createClient>,
-  item: OfflineSyncMutation
+  item: OfflineSyncMutation,
+  authUserId: string
 ): Promise<void> {
   if (!supabase) return;
   const athleteId = item.athleteId || item.athleteSnapshot?.id;
@@ -1253,7 +1254,11 @@ async function flushSingleAthleteMutation(
 
   if (item.mutationType === "athlete_delete") {
     const { error } = await withSyncTimeout(
-      supabase.from("athletes").delete().eq("id", athleteId),
+      supabase
+        .from("athletes")
+        .delete()
+        .eq("id", athleteId)
+        .eq("trainer_id", authUserId),
       10000,
       `DELETE public.athletes (${athleteId})`
     );
@@ -1275,10 +1280,11 @@ async function flushSingleAthleteMutation(
   const athlete = item.athleteSnapshot;
   if (!athlete) return;
 
-  // Sincroniza campos completos do CRM na tabela public.athletes (com fallback gracioso caso colunas extras não existam)
+  // Sincroniza campos completos do CRM na tabela public.athletes com trainer_id explícito (RLS estrito)
   if (item.mutationType === "athlete_create") {
     const fullPayload: Record<string, unknown> = {
       id: athlete.id,
+      trainer_id: authUserId,
       name: athlete.name,
       email: athlete.email,
       status: athlete.status,
@@ -1303,6 +1309,7 @@ async function flushSingleAthleteMutation(
         );
         const corePayload = {
           id: athlete.id,
+          trainer_id: authUserId,
           name: athlete.name,
           email: athlete.email,
           status: athlete.status,
@@ -1344,6 +1351,7 @@ async function flushSingleAthleteMutation(
     item.mutationType === "athlete_restore"
   ) {
     const fullPayload: Record<string, unknown> = {
+      trainer_id: authUserId,
       name: athlete.name,
       email: athlete.email,
       status: athlete.status,
@@ -1355,7 +1363,11 @@ async function flushSingleAthleteMutation(
     };
 
     const { error } = await withSyncTimeout(
-      supabase.from("athletes").update(fullPayload).eq("id", athlete.id),
+      supabase
+        .from("athletes")
+        .update(fullPayload)
+        .eq("id", athlete.id)
+        .eq("trainer_id", authUserId),
       10000,
       `UPDATE public.athletes (${athlete.name})`
     );
@@ -1367,12 +1379,17 @@ async function flushSingleAthleteMutation(
           error.message
         );
         const corePayload = {
+          trainer_id: authUserId,
           name: athlete.name,
           email: athlete.email,
           status: athlete.status,
         };
         const { error: fallbackErr } = await withSyncTimeout(
-          supabase.from("athletes").update(corePayload).eq("id", athlete.id),
+          supabase
+            .from("athletes")
+            .update(corePayload)
+            .eq("id", athlete.id)
+            .eq("trainer_id", authUserId),
           10000,
           `UPDATE (fallback) public.athletes (${athlete.name})`
         );
@@ -1408,7 +1425,8 @@ const SYNC_UUID_REGEX =
 
 async function flushSingleExerciseLogMutation(
   supabase: ReturnType<typeof createClient>,
-  item: OfflineSyncMutation
+  item: OfflineSyncMutation,
+  authUserId: string
 ): Promise<void> {
   if (!supabase) return;
   const snap = item.exerciseLogSnapshot;
@@ -1420,10 +1438,15 @@ async function flushSingleExerciseLogMutation(
       ? supabase
           .from("exercise_logs")
           .delete()
+          .eq("trainer_id", authUserId)
           .eq("athlete_id", snap.athlete_id)
           .eq("exercise_name", snap.exercise_name.trim())
           .eq("performed_date", snap.performed_date)
-      : supabase.from("exercise_logs").delete().eq("id", logId as string);
+      : supabase
+          .from("exercise_logs")
+          .delete()
+          .eq("trainer_id", authUserId)
+          .eq("id", logId as string);
 
     const { error } = await withSyncTimeout(
       deleteQuery,
@@ -1463,6 +1486,7 @@ async function flushSingleExerciseLogMutation(
         : null;
 
     const payload: Record<string, unknown> = {
+      trainer_id: authUserId,
       athlete_id: snap.athlete_id,
       workout_id: safeWorkoutId,
       exercise_id: snap.exercise_id ?? null,
@@ -1483,7 +1507,7 @@ async function flushSingleExerciseLogMutation(
           onConflict: "athlete_id,exercise_name,performed_date",
         })
         .select(
-          "id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at"
+          "id, trainer_id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at"
         )
         .single(),
       10000,
@@ -1511,6 +1535,7 @@ async function flushSingleExerciseLogMutation(
       }
       await lpsOfflineDb.exerciseLogs.put({
         id: serverId,
+        trainer_id: String(serverRow.trainer_id ?? authUserId),
         athlete_id: String(serverRow.athlete_id),
         workout_id: serverRow.workout_id ? String(serverRow.workout_id) : null,
         exercise_id: serverRow.exercise_id ? String(serverRow.exercise_id) : null,
@@ -1533,7 +1558,8 @@ async function flushSingleExerciseLogMutation(
 
 async function flushSingleWorkoutPrescriptionMutation(
   supabase: ReturnType<typeof createClient>,
-  item: OfflineSyncMutation
+  item: OfflineSyncMutation,
+  authUserId: string
 ): Promise<void> {
   if (!supabase) return;
   const payload = item.workoutPrescriptionPayload;
@@ -1557,6 +1583,7 @@ async function flushSingleWorkoutPrescriptionMutation(
       .from("workouts")
       .select("id")
       .eq("athlete_id", targetAthleteId)
+      .eq("trainer_id", authUserId)
       .order("created_at", { ascending: false })
       .limit(1),
     8000,
@@ -1583,11 +1610,13 @@ async function flushSingleWorkoutPrescriptionMutation(
       supabase
         .from("workouts")
         .update({
+          trainer_id: authUserId,
           athlete_id: targetAthleteId,
           name: workoutName,
           content: payload.content,
         })
-        .eq("id", existingId),
+        .eq("id", existingId)
+        .eq("trainer_id", authUserId),
       10000,
       `UPDATE public.workouts (${workoutName})`
     );
@@ -1603,6 +1632,7 @@ async function flushSingleWorkoutPrescriptionMutation(
   }
 
   const insertBody: Record<string, unknown> = {
+    trainer_id: authUserId,
     athlete_id: targetAthleteId,
     name: workoutName,
     content: payload.content,
@@ -1658,7 +1688,8 @@ function base64DataUrlToBlob(dataUrl: string): {
 
 async function flushSingleAppointmentMutation(
   supabase: ReturnType<typeof createClient>,
-  item: OfflineSyncMutation
+  item: OfflineSyncMutation,
+  authUserId: string
 ): Promise<void> {
   if (!supabase) return;
   const snap = item.appointmentSnapshot;
@@ -1667,7 +1698,11 @@ async function flushSingleAppointmentMutation(
 
   if (item.mutationType === "appointment_delete") {
     const { error } = await withSyncTimeout(
-      supabase.from("appointments").delete().eq("id", appointmentId),
+      supabase
+        .from("appointments")
+        .delete()
+        .eq("id", appointmentId)
+        .eq("trainer_id", authUserId),
       10000,
       `DELETE public.appointments (${appointmentId})`
     );
@@ -1709,6 +1744,7 @@ async function flushSingleAppointmentMutation(
 
     const payload: Record<string, unknown> = {
       id: snap.id,
+      trainer_id: authUserId,
       athlete_id: safeAthleteId,
       title: snap.title ?? null,
       is_block: Boolean(snap.is_block),
@@ -1748,7 +1784,8 @@ async function flushSingleAppointmentMutation(
 
 async function flushSingleCheckinMutation(
   supabase: ReturnType<typeof createClient>,
-  item: OfflineSyncMutation
+  item: OfflineSyncMutation,
+  authUserId: string
 ): Promise<void> {
   if (!supabase) return;
   const snap = item.checkinSnapshot;
@@ -1757,7 +1794,11 @@ async function flushSingleCheckinMutation(
 
   if (item.mutationType === "checkin_delete") {
     const { error } = await withSyncTimeout(
-      supabase.from("training_checkins").delete().eq("id", checkinId),
+      supabase
+        .from("training_checkins")
+        .delete()
+        .eq("id", checkinId)
+        .eq("trainer_id", authUserId),
       10000,
       `DELETE public.training_checkins (${checkinId})`
     );
@@ -1793,7 +1834,7 @@ async function flushSingleCheckinMutation(
     if (resolvedPhotoUrl && resolvedPhotoUrl.startsWith("data:image/")) {
       const converted = base64DataUrlToBlob(resolvedPhotoUrl);
       if (converted) {
-        const storagePath = `checkins/sync/${snap.id}/photo-${Date.now()}.${converted.ext}`;
+        const storagePath = `checkins/${authUserId}/${snap.id}/photo-${Date.now()}.${converted.ext}`;
         const { error: uploadErr } = await supabase.storage
           .from("exercise-media")
           .upload(storagePath, converted.blob, {
@@ -1836,6 +1877,7 @@ async function flushSingleCheckinMutation(
 
     const payload: Record<string, unknown> = {
       id: snap.id,
+      trainer_id: authUserId,
       athlete_id: snap.athlete_id,
       appointment_id: safeAppointmentId,
       workout_id: safeWorkoutId,
@@ -2050,12 +2092,21 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
       .orderBy("createdAt")
       .toArray();
 
-    // Validação leve de sessão com timeout curto (sem travar em redes instáveis)
-    await withSyncTimeout(
+    // Validação obrigatória de sessão autenticada antes de enviar qualquer mutação (evita loop 401/403 sob RLS estrito)
+    const sessionRes = await withSyncTimeout(
       supabase.auth.getSession(),
       3000,
       "Leitura rápida de sessão Supabase"
     ).catch(() => null);
+
+    const authUserId = sessionRes?.data?.session?.user?.id ?? null;
+    if (!authUserId || !SYNC_UUID_REGEX.test(authUserId)) {
+      return {
+        flushedCount: 0,
+        remainingCount: initialCount,
+        error: null,
+      };
+    }
 
     // Prepare local fallback map (never stored in auth cookies)
     let currentLocalWorkoutsMap: Record<
@@ -2081,35 +2132,39 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
     for (const item of pendingItems) {
       try {
         if (item.mutationType.startsWith("athlete_")) {
-          await flushSingleAthleteMutation(supabase, item);
+          await flushSingleAthleteMutation(supabase, item, authUserId);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
         }
 
         if (item.mutationType.startsWith("exercise_log_")) {
-          await flushSingleExerciseLogMutation(supabase, item);
+          await flushSingleExerciseLogMutation(supabase, item, authUserId);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
         }
 
         if (item.mutationType === "workout_upsert") {
-          await flushSingleWorkoutPrescriptionMutation(supabase, item);
+          await flushSingleWorkoutPrescriptionMutation(
+            supabase,
+            item,
+            authUserId
+          );
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
         }
 
         if (item.mutationType.startsWith("appointment_")) {
-          await flushSingleAppointmentMutation(supabase, item);
+          await flushSingleAppointmentMutation(supabase, item, authUserId);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
         }
 
         if (item.mutationType.startsWith("checkin_")) {
-          await flushSingleCheckinMutation(supabase, item);
+          await flushSingleCheckinMutation(supabase, item, authUserId);
           await lpsOfflineDb.syncQueue.delete(item.id);
           flushedCount += 1;
           continue;
@@ -2148,7 +2203,8 @@ async function executeFlushOfflineQueue(): Promise<FlushQueueResult> {
               video_id: ex.videoId ?? null,
               image_url: safeDbImageUrl,
             })
-            .eq("id", ex.id),
+            .eq("id", ex.id)
+            .eq("trainer_id", authUserId),
           10000,
           `UPDATE public.exercises (${ex.name})`
         );

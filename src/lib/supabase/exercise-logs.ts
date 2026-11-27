@@ -8,12 +8,16 @@ import {
   type OfflineExerciseLogRecord,
 } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
+import {
+  getActiveSupabaseSessionUserId,
+  getCachedTrainerUserId,
+} from "@/lib/supabase/offline-auth";
 import type { ExerciseLogRecord } from "@/types/lps";
 
 export const EXERCISE_LOGS_UPDATED_EVENT = "lps:exercise-logs-updated";
 
 const EXERCISE_LOG_SELECT =
-  "id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at";
+  "id, trainer_id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -202,6 +206,7 @@ function mapRowToExerciseLogRecord(
 
   return {
     id: String(row.id),
+    trainer_id: row.trainer_id ? String(row.trainer_id) : undefined,
     athlete_id: String(row.athlete_id),
     workout_id: row.workout_id ? String(row.workout_id) : null,
     exercise_id: row.exercise_id ? String(row.exercise_id) : null,
@@ -259,6 +264,12 @@ export async function fetchExerciseLogsFromSupabase(
         typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
 
       if (!supabase || !isOnline || !UUID_REGEX.test(trimmedAthleteId)) {
+        inMemoryLogsByAthlete.set(trimmedAthleteId, localLogs);
+        return localLogs;
+      }
+
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (!authUserId) {
         inMemoryLogsByAthlete.set(trimmedAthleteId, localLogs);
         return localLogs;
       }
@@ -520,6 +531,8 @@ export async function upsertExerciseLogOfflineFirst(
 
     const record: ExerciseLogRecord = {
       id: generatedId,
+      trainer_id:
+        baseExisting?.trainer_id || getCachedTrainerUserId() || undefined,
       athlete_id: cleanAthleteId,
       workout_id: safeWorkoutId,
       exercise_id: input.exercise_id ?? baseExisting?.exercise_id ?? null,

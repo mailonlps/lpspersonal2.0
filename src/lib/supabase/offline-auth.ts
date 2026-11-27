@@ -1,8 +1,45 @@
-import type { User } from "@supabase/supabase-js";
+import type { SupabaseClient, User } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
 
 const CACHED_TRAINER_STORAGE_KEY = "lps_cached_trainer_profile";
 export const TRAINER_PROFILE_UPDATED_EVENT = "lps:trainer-profile-updated";
+const AUTH_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidAuthUuid(value?: string | null): boolean {
+  return typeof value === "string" && AUTH_UUID_REGEX.test(value.trim());
+}
+
+export function getCachedTrainerUserId(): string {
+  const id = readCachedTrainerProfile()?.id?.trim() ?? "";
+  return isValidAuthUuid(id) ? id : "";
+}
+
+/**
+ * Obtém de forma rápida e não-bloqueante o user.id da sessão Supabase autenticada.
+ * Retorna null se não houver sessão ativa (evitando requisições 401/403 sob RLS estrito).
+ */
+export async function getActiveSupabaseSessionUserId(
+  supabase: SupabaseClient | null,
+  timeoutMs = 2500
+): Promise<string | null> {
+  if (!supabase) return null;
+  try {
+    const res = await Promise.race([
+      supabase.auth.getSession(),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), timeoutMs)
+      ),
+    ]);
+    if (res === "timeout") {
+      return null;
+    }
+    const uid = res.data.session?.user?.id ?? null;
+    return uid && isValidAuthUuid(uid) ? uid : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface CachedTrainerProfile {
   id: string;

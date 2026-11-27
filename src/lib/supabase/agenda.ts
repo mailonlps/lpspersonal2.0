@@ -12,6 +12,10 @@ import {
 } from "@/lib/dexie";
 import { createClient } from "@/lib/supabase/client";
 import { getLocalIsoDate } from "@/lib/supabase/exercise-logs";
+import {
+  getActiveSupabaseSessionUserId,
+  getCachedTrainerUserId,
+} from "@/lib/supabase/offline-auth";
 import type {
   AppointmentModality,
   AppointmentRecord,
@@ -24,10 +28,10 @@ import type {
 export const AGENDA_UPDATED_EVENT = "lps:agenda-updated";
 
 const APPOINTMENT_SELECT =
-  "id, athlete_id, title, is_block, appointment_date, start_time, end_time, modality, status, recurrence_group_id, recurrence_days, notes, created_at, updated_at";
+  "id, trainer_id, athlete_id, title, is_block, appointment_date, start_time, end_time, modality, status, recurrence_group_id, recurrence_days, notes, created_at, updated_at";
 
 const CHECKIN_SELECT =
-  "id, athlete_id, appointment_id, workout_id, checkin_date, session_type, photo_url, notes, created_at, updated_at";
+  "id, trainer_id, athlete_id, appointment_id, workout_id, checkin_date, session_type, photo_url, notes, created_at, updated_at";
 
 const REMOTE_COOLDOWN_MS = 10000;
 
@@ -222,6 +226,7 @@ function mapRowToAppointment(row: Record<string, unknown>): AppointmentRecord {
 
   return {
     id: String(row.id),
+    trainer_id: row.trainer_id ? String(row.trainer_id) : undefined,
     athlete_id: row.athlete_id ? String(row.athlete_id) : null,
     title: row.title ? String(row.title) : null,
     is_block: Boolean(row.is_block),
@@ -247,6 +252,7 @@ function mapRowToCheckin(row: Record<string, unknown>): TrainingCheckinRecord {
   const nowIso = new Date().toISOString();
   return {
     id: String(row.id),
+    trainer_id: row.trainer_id ? String(row.trainer_id) : undefined,
     athlete_id: String(row.athlete_id),
     appointment_id: row.appointment_id ? String(row.appointment_id) : null,
     workout_id: row.workout_id ? String(row.workout_id) : null,
@@ -289,6 +295,12 @@ export async function fetchAppointmentsFromSupabase(options?: {
         typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
 
       if (!supabase || !isOnline) {
+        inMemoryAppointmentsCache = localList;
+        return localList;
+      }
+
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (!authUserId) {
         inMemoryAppointmentsCache = localList;
         return localList;
       }
@@ -427,6 +439,12 @@ export async function fetchTrainingCheckinsFromSupabase(options?: {
         typeof navigator !== "undefined" ? navigator.onLine : Boolean(supabase);
 
       if (!supabase || !isOnline) {
+        inMemoryCheckinsCache = localList;
+        return localList;
+      }
+
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (!authUserId) {
         inMemoryCheckinsCache = localList;
         return localList;
       }
@@ -570,10 +588,15 @@ export async function fetchGlobalExerciseLogsForAgenda(options?: {
         return localLogs;
       }
 
+      const authUserId = await getActiveSupabaseSessionUserId(supabase);
+      if (!authUserId) {
+        return localLogs;
+      }
+
       const { data: rows, error } = await supabase
         .from("exercise_logs")
         .select(
-          "id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at"
+          "id, trainer_id, athlete_id, workout_id, exercise_id, exercise_name, load_kg, sets, reps, volume_kg, performed_date, notes, created_at, updated_at"
         )
         .order("performed_date", { ascending: false })
         .limit(500);
@@ -694,6 +717,7 @@ export async function createAppointmentsOfflineFirst(
       : null;
 
     const nowIso = new Date().toISOString();
+    const cachedTrainerId = getCachedTrainerUserId() || undefined;
     const createdRecords: AppointmentRecord[] = [];
 
     for (let i = 0; i < targetDates.length; i += 1) {
@@ -705,6 +729,7 @@ export async function createAppointmentsOfflineFirst(
 
       const record: AppointmentRecord = {
         id,
+        trainer_id: cachedTrainerId,
         athlete_id: cleanAthleteId,
         title: cleanTitle,
         is_block: isBlock,
@@ -789,8 +814,11 @@ export async function updateAppointmentOfflineFirst(
     }
 
     const nowIso = new Date().toISOString();
+    const cachedTrainerId =
+      current.trainer_id || getCachedTrainerUserId() || undefined;
     const updated: AppointmentRecord = {
       ...current,
+      trainer_id: cachedTrainerId,
       athlete_id:
         patch.athlete_id !== undefined ? patch.athlete_id : current.athlete_id,
       title: patch.title !== undefined ? patch.title : current.title,
@@ -839,6 +867,7 @@ export async function updateAppointmentOfflineFirst(
 
         autoCreatedCheckin = {
           id: checkinId,
+          trainer_id: cachedTrainerId,
           athlete_id: updated.athlete_id,
           appointment_id: updated.id,
           workout_id: null,
@@ -975,6 +1004,7 @@ export async function upsertTrainingCheckinOfflineFirst(
 
     const record: TrainingCheckinRecord = {
       id,
+      trainer_id: existing?.trainer_id || getCachedTrainerUserId() || undefined,
       athlete_id: cleanAthleteId,
       appointment_id:
         input.appointment_id !== undefined

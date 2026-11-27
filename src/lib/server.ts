@@ -80,10 +80,18 @@ export async function fetchActiveAthletesServer(): Promise<AthleteRecord[]> {
   if (!supabase) return [];
 
   try {
+    const sessionRes = await withTimeout(supabase.auth.getSession(), 1500);
+    let user: User | null = sessionRes?.data?.session?.user ?? null;
+    if (!user) {
+      const userRes = await withTimeout(supabase.auth.getUser(), 1500);
+      user = userRes?.data?.user ?? null;
+    }
+    if (!user) return [];
+
     const queryResult = await withTimeout(
       supabase
         .from("athletes")
-        .select("id, name, email, status, created_at")
+        .select("id, trainer_id, name, email, status, created_at")
         .eq("status", "ativo")
         .order("created_at", { ascending: false }),
       2000
@@ -93,7 +101,7 @@ export async function fetchActiveAthletesServer(): Promise<AthleteRecord[]> {
       return queryResult.data.map((row) => ({
         id: String(row.id),
         trainer_id: String(
-          (row as Record<string, unknown>).trainer_id ?? ""
+          (row as Record<string, unknown>).trainer_id ?? user?.id ?? ""
         ),
         name: String(row.name ?? "Atleta LPS"),
         email: String(row.email ?? ""),

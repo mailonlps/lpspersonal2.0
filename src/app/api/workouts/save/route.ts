@@ -6,6 +6,7 @@ interface SaveWorkoutPayload {
   workoutId?: string;
   selectedAthleteId?: string;
   name?: string;
+  createNewCopy?: boolean;
   content?: {
     workoutTitle?: string;
     athleteId?: string;
@@ -49,6 +50,29 @@ export async function POST(request: Request) {
       );
     }
 
+    // Validação estrita da sessão autenticada a partir dos cookies SSR
+    const {
+      data: { user: authUser },
+    } = await supabase.auth.getUser();
+
+    let trainerId = authUser?.id ?? null;
+    if (!trainerId) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      trainerId = session?.user?.id ?? null;
+    }
+
+    if (!trainerId) {
+      return NextResponse.json(
+        {
+          error:
+            "Sessão não autenticada. Faça login novamente para salvar a prescrição.",
+        },
+        { status: 401 }
+      );
+    }
+
     const workoutName =
       (body.name ?? body.content?.workoutTitle ?? "").trim() ||
       "Microciclo A • Hipertrofia & Força";
@@ -64,41 +88,47 @@ export async function POST(request: Request) {
       updatedAt: body.content?.updatedAt ?? new Date().toISOString(),
     };
 
-    // 1. Check if a workout record already exists for this athlete_id
+    const createNewCopy = Boolean(body.createNewCopy);
+
+    // 1. Consulta se já existe treino ativo para este atleta vinculado ao trainer_id autenticado
     const { data: existingRows, error: lookupError } = await supabase
       .from("workouts")
-      .select("id, athlete_id, name, content, created_at")
+      .select("id, trainer_id, athlete_id, name, content, created_at")
       .eq("athlete_id", selectedAthleteId)
+      .eq("trainer_id", trainerId)
       .order("created_at", { ascending: false })
       .limit(1);
 
     if (lookupError) {
       return NextResponse.json(
         {
-          error: `Erro ao consultar tabela workouts no Supabase (${lookupError.message}). Execute o script SQL de preparação da tabela workouts no painel do Supabase.`,
+          error: `Erro ao consultar tabela workouts no Supabase (${lookupError.message}).`,
           code: lookupError.code,
         },
         { status: 500 }
       );
     }
 
-    const existingWorkoutId = existingRows?.[0]?.id
-      ? String(existingRows[0].id)
-      : body.workoutId && UUID_REGEX.test(body.workoutId)
-        ? body.workoutId
-        : undefined;
+    const existingWorkoutId =
+      !createNewCopy && existingRows?.[0]?.id
+        ? String(existingRows[0].id)
+        : !createNewCopy && body.workoutId && UUID_REGEX.test(body.workoutId)
+          ? body.workoutId
+          : undefined;
 
-    if (existingWorkoutId && existingRows && existingRows.length > 0) {
-      // Update existing workout for the athlete
+    if (!createNewCopy && existingWorkoutId && existingRows && existingRows.length > 0) {
+      // Atualiza prescrição existente sob RLS estrito (trainer_id = auth.uid())
       const { data: updatedRow, error: updateError } = await supabase
         .from("workouts")
         .update({
+          trainer_id: trainerId,
           athlete_id: selectedAthleteId,
           name: workoutName,
           content: jsonbContent,
         })
         .eq("id", existingWorkoutId)
-        .select("id, athlete_id, name, content, created_at")
+        .eq("trainer_id", trainerId)
+        .select("id, trainer_id, athlete_id, name, content, created_at")
         .single();
 
       if (updateError) {
@@ -118,21 +148,22 @@ export async function POST(request: Request) {
       });
     }
 
-    // Insert (or Upsert) new workout row for this athlete
+    // Insere ou faz Upsert com trainer_id explícito
     const insertPayload: Record<string, unknown> = {
+      trainer_id: trainerId,
       athlete_id: selectedAthleteId,
       name: workoutName,
       content: jsonbContent,
     };
 
-    if (existingWorkoutId) {
+    if (existingWorkoutId && !createNewCopy) {
       insertPayload.id = existingWorkoutId;
     }
 
     const { data: insertedRow, error: insertError } = await supabase
       .from("workouts")
       .upsert(insertPayload, { onConflict: "id" })
-      .select("id, athlete_id, name, content, created_at")
+      .select("id, trainer_id, athlete_id, name, content, created_at")
       .single();
 
     if (insertError) {

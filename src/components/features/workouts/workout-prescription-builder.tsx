@@ -1686,6 +1686,7 @@ export function WorkoutPrescriptionBuilder({
         const timer = window.setTimeout(() => controller.abort(), 8000);
         const response = await fetch("/api/workouts/save", {
           method: "POST",
+          credentials: "same-origin",
           headers: {
             "Content-Type": "application/json",
           },
